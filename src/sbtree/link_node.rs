@@ -1,4 +1,6 @@
-#[derive(Clone)]
+use std::{fmt::Debug, mem::ManuallyDrop};
+
+#[derive(Debug, Clone)]
 pub struct Node<T> {
     pub next: NodeLink<T>,
     pub prev: NodeLink<T>,
@@ -14,19 +16,19 @@ impl<T> Node<T> {
         }
     }
 }
+impl<T> From<T> for Node<T> {
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct NodeLink<T>(Option<std::ptr::NonNull<Node<T>>>);
 
 impl<T> NodeLink<T> {
     pub fn new() -> Self {
         Self(None)
     }
-    pub fn from_node(value: Node<T>) -> Self {
-        let ptr = Box::into_non_null(Box::new(value));
-        Self(Some(ptr))
-    }
-
     pub fn is_empty(&self) -> bool {
         self.0.is_none()
     }
@@ -34,7 +36,7 @@ impl<T> NodeLink<T> {
         self.0.as_ref().map(|item| unsafe { item.as_ref() })
     }
     pub fn as_mut<'a>(&mut self) -> Option<&'a mut Node<T>> {
-        self.0.as_ref().map(|item| unsafe { item.clone().as_mut() })
+        self.0.as_mut().map(|item| unsafe { item.as_mut() })
     }
     pub fn take(&mut self) -> Option<Node<T>> {
         if let Some(node) = self.0.take() {
@@ -58,8 +60,36 @@ impl<T> Default for NodeLink<T> {
         Self::new()
     }
 }
-impl<T> Drop for NodeLink<T> {
-    fn drop(&mut self) {
-        self.take();
+impl<T> From<Node<T>> for NodeLink<T> {
+    fn from(value: Node<T>) -> Self {
+        let ptr = Box::into_non_null(Box::new(value));
+        Self(Some(ptr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link() {
+        let mut link = NodeLink::new();
+        {
+            let mut link_a = NodeLink::from(Node::from(5));
+
+            if let Some(node) = link_a.as_mut() {
+                node.next = NodeLink::from(Node::from(6));
+            }
+            link = link_a.clone();
+            drop(link_a);
+        }
+        assert_eq!(
+            link.as_ref().and_then(|item| item
+                .next
+                .as_ref()
+                .as_ref()
+                .map(|item| item.value.clone())),
+            Some(6)
+        );
     }
 }

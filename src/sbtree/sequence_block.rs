@@ -1,13 +1,14 @@
+use super::sequence::Sequence;
 use std::{fmt::Debug, mem::MaybeUninit};
 
 const BLOCK_SIZE: usize = 6;
 
-pub struct BlockValue<T: Ord> {
+pub struct SequenceBlock<T: Ord> {
     values: Box<[MaybeUninit<T>]>,
     len: usize,
 }
 
-impl<T: Ord> BlockValue<T> {
+impl<T: Ord> SequenceBlock<T> {
     pub fn new() -> Self {
         Self {
             values: Box::new_uninit_slice(BLOCK_SIZE),
@@ -15,9 +16,6 @@ impl<T: Ord> BlockValue<T> {
         }
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
     pub fn is_full(&self) -> bool {
         self.len == BLOCK_SIZE
     }
@@ -30,20 +28,31 @@ impl<T: Ord> BlockValue<T> {
         })
     }
 
-    pub fn lower_bound(&self) -> Option<&'_ T> {
+    #[inline(always)]
+    fn last_index(&self) -> usize {
+        self.len - 1
+    }
+}
+impl<T: Ord> Sequence<T> for SequenceBlock<T> {
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    fn lower_bound(&self) -> Option<&'_ T> {
         if self.is_empty() {
             return None;
         }
         unsafe { Some(self.values[0].assume_init_ref()) }
     }
-    pub fn upper_bound(&self) -> Option<&'_ T> {
+    fn upper_bound(&self) -> Option<&'_ T> {
         if self.is_empty() {
             return None;
         }
         unsafe { Some(self.values[self.last_index()].assume_init_ref()) }
     }
-
-    pub fn insert(&mut self, value: T) -> Option<T> {
+    fn insert(&mut self, value: T) -> Option<T> {
         if self.is_full() {
             return Some(value);
         }
@@ -77,7 +86,7 @@ impl<T: Ord> BlockValue<T> {
         self.len += 1;
         return None;
     }
-    pub fn remove(&mut self, value: &T) -> Option<T> {
+    fn remove(&mut self, value: &T) -> Option<T> {
         if self.is_empty() {
             return None;
         }
@@ -101,8 +110,7 @@ impl<T: Ord> BlockValue<T> {
         }
         return None;
     }
-
-    pub fn pop_lower_bound(&mut self) -> Option<T> {
+    fn pop_lower_bound(&mut self) -> Option<T> {
         if self.is_empty() {
             return None;
         }
@@ -117,7 +125,7 @@ impl<T: Ord> BlockValue<T> {
         self.len = last;
         return Some(hold_value);
     }
-    pub fn pop_upper_bound(&mut self) -> Option<T> {
+    fn pop_upper_bound(&mut self) -> Option<T> {
         if self.is_empty() {
             return None;
         }
@@ -128,19 +136,14 @@ impl<T: Ord> BlockValue<T> {
         self.len = last;
         return Some(hold_value);
     }
-
-    #[inline(always)]
-    fn last_index(&self) -> usize {
-        self.len - 1
-    }
 }
-impl<T: Debug + Ord> Debug for BlockValue<T> {
+impl<T: Debug + Ord> Debug for SequenceBlock<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?}", self.to_vec())
     }
 }
-impl<T: Ord> Eq for BlockValue<T> {}
-impl<T: Ord> PartialEq for BlockValue<T> {
+impl<T: Ord> Eq for SequenceBlock<T> {}
+impl<T: Ord> PartialEq for SequenceBlock<T> {
     fn eq(&self, other: &Self) -> bool {
         if self.len.ne(&other.len) {
             return false;
@@ -158,53 +161,27 @@ impl<T: Ord> PartialEq for BlockValue<T> {
         return true;
     }
 }
-impl<T: Ord> Ord for BlockValue<T> {
+impl<T: Ord> Ord for SequenceBlock<T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.partial_cmp(other)
-            .expect("Block is empty or overlapping!")
+        self.compare(other).expect("Block is empty or overlapping!")
     }
 }
-impl<T: Ord> PartialOrd for BlockValue<T> {
+impl<T: Ord> PartialOrd for SequenceBlock<T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        if self.is_empty() || other.is_empty() {
-            return None;
-        }
-        match (
-            self.lower_bound(),
-            self.upper_bound(),
-            other.lower_bound(),
-            other.upper_bound(),
-        ) {
-            (Some(lhs_lower), Some(lhs_upper), Some(rhs_lower), Some(rhs_upper))
-                if lhs_lower.eq(rhs_lower) && lhs_upper.eq(rhs_upper) && self.eq(other) =>
-            {
-                Some(std::cmp::Ordering::Equal)
-            }
-            (Some(lhs_lower), Some(lhs_upper), Some(_), Some(rhs_upper))
-                if lhs_lower.gt(rhs_upper) && lhs_upper.gt(lhs_lower) =>
-            {
-                Some(std::cmp::Ordering::Greater)
-            }
-            (Some(lhs_lower), Some(lhs_upper), Some(rhs_lower), Some(_))
-                if lhs_upper.lt(rhs_lower) && lhs_lower.lt(lhs_upper) =>
-            {
-                Some(std::cmp::Ordering::Less)
-            }
-            (_, _, _, _) => None,
-        }
+        self.compare(other)
     }
 }
-impl<T: Ord> From<[T; BLOCK_SIZE]> for BlockValue<T> {
+impl<T: Ord> From<[T; BLOCK_SIZE]> for SequenceBlock<T> {
     fn from(value: [T; BLOCK_SIZE]) -> Self {
         value.into_iter().collect()
     }
 }
-impl<T: Ord> From<Vec<T>> for BlockValue<T> {
+impl<T: Ord> From<Vec<T>> for SequenceBlock<T> {
     fn from(value: Vec<T>) -> Self {
         value.into_iter().collect()
     }
 }
-impl<T: Ord> IntoIterator for BlockValue<T> {
+impl<T: Ord> IntoIterator for SequenceBlock<T> {
     type Item = T;
     type IntoIter = std::iter::Map<
         std::iter::Take<std::vec::IntoIter<MaybeUninit<T>>>,
@@ -218,7 +195,7 @@ impl<T: Ord> IntoIterator for BlockValue<T> {
             .map(|item| unsafe { item.assume_init() })
     }
 }
-impl<T: Ord> FromIterator<T> for BlockValue<T> {
+impl<T: Ord> FromIterator<T> for SequenceBlock<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut block = Self::new();
 
@@ -235,7 +212,7 @@ mod tests {
 
     #[test]
     fn test_full_insert() {
-        let mut block: BlockValue<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
+        let mut block: SequenceBlock<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
 
         assert_eq!(block.len, BLOCK_SIZE);
         assert!(!block.is_empty());
@@ -251,7 +228,7 @@ mod tests {
 
     #[test]
     fn test_dublicate_insert() {
-        let mut block: BlockValue<i32> = [3].into_iter().collect();
+        let mut block: SequenceBlock<i32> = [3].into_iter().collect();
 
         assert_eq!(block.len, 1);
         assert!(!block.is_empty());
@@ -264,7 +241,7 @@ mod tests {
 
     #[test]
     fn test_remove_mid() {
-        let mut block: BlockValue<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
+        let mut block: SequenceBlock<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
 
         assert_eq!(block.remove(&3), Some(3));
         assert_eq!(block.len, BLOCK_SIZE - 1);
@@ -278,7 +255,7 @@ mod tests {
 
     #[test]
     fn test_pop_lower_bound() {
-        let mut block: BlockValue<i32> = [0, 50, -50].into_iter().collect();
+        let mut block: SequenceBlock<i32> = [0, 50, -50].into_iter().collect();
 
         assert_eq!(block.pop_lower_bound(), Some(-50));
         assert_eq!(block.pop_lower_bound(), Some(0));
@@ -290,7 +267,7 @@ mod tests {
 
     #[test]
     fn test_pop_upper_bound() {
-        let mut block: BlockValue<i32> = [0, 50, -50].into_iter().collect();
+        let mut block: SequenceBlock<i32> = [0, 50, -50].into_iter().collect();
 
         assert_eq!(block.pop_upper_bound(), Some(50));
         assert_eq!(block.pop_upper_bound(), Some(0));
@@ -303,42 +280,46 @@ mod tests {
     #[test]
     fn test_compare() {
         assert_ne!(
-            BlockValue::<i32>::from(vec![1, 2, 3]),
-            BlockValue::<i32>::from(vec![1, 3]),
+            SequenceBlock::<i32>::from(vec![1, 2, 3]),
+            SequenceBlock::<i32>::from(vec![1, 3]),
         );
         assert_eq!(
-            BlockValue::<i32>::from(vec![7, 6, 9]),
-            BlockValue::<i32>::from(vec![9, 7, 6]),
+            SequenceBlock::<i32>::from(vec![7, 6, 9]),
+            SequenceBlock::<i32>::from(vec![9, 7, 6]),
         );
         assert_eq!(
-            BlockValue::<i32>::from(vec![1, 2, 3]).partial_cmp(&BlockValue::<i32>::from(vec![])),
+            SequenceBlock::<i32>::from(vec![1, 2, 3])
+                .partial_cmp(&SequenceBlock::<i32>::from(vec![])),
             None
         );
         assert_eq!(
-            BlockValue::<i32>::from(vec![1, 3])
-                .partial_cmp(&BlockValue::<i32>::from(vec![1, 2, 3])),
+            SequenceBlock::<i32>::from(vec![1, 3])
+                .partial_cmp(&SequenceBlock::<i32>::from(vec![1, 2, 3])),
             None
         );
         assert_eq!(
-            BlockValue::<i32>::from(vec![5, 15]).partial_cmp(&BlockValue::<i32>::from(vec![0, 10])),
+            SequenceBlock::<i32>::from(vec![5, 15])
+                .partial_cmp(&SequenceBlock::<i32>::from(vec![0, 10])),
             None
         );
         assert_eq!(
-            BlockValue::<i32>::from(vec![5, 15])
-                .partial_cmp(&BlockValue::<i32>::from(vec![10, 20])),
+            SequenceBlock::<i32>::from(vec![5, 15])
+                .partial_cmp(&SequenceBlock::<i32>::from(vec![10, 20])),
             None
         );
         assert_eq!(
-            BlockValue::<i32>::from(vec![3, 6, 9]).cmp(&BlockValue::<i32>::from(vec![9, 3, 6])),
+            SequenceBlock::<i32>::from(vec![3, 6, 9])
+                .cmp(&SequenceBlock::<i32>::from(vec![9, 3, 6])),
             std::cmp::Ordering::Equal
         );
         assert_eq!(
-            BlockValue::<i32>::from(vec![10, 15, 20]).cmp(&BlockValue::<i32>::from(vec![-5, 0, 5])),
+            SequenceBlock::<i32>::from(vec![10, 15, 20])
+                .cmp(&SequenceBlock::<i32>::from(vec![-5, 0, 5])),
             std::cmp::Ordering::Greater
         );
         assert_eq!(
-            BlockValue::<i32>::from(vec![10, 15, 20])
-                .cmp(&BlockValue::<i32>::from(vec![21, 25, 30])),
+            SequenceBlock::<i32>::from(vec![10, 15, 20])
+                .cmp(&SequenceBlock::<i32>::from(vec![21, 25, 30])),
             std::cmp::Ordering::Less
         );
     }
