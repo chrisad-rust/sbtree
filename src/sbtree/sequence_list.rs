@@ -2,7 +2,7 @@ use std::fmt::Debug;
 
 use super::{
     link_node::{Node, NodeLink},
-    sequence::Sequence,
+    sequence::{Sequence, SequenceBound},
 };
 
 pub struct SequenceList<T: Ord> {
@@ -36,30 +36,155 @@ impl<T: Ord> SequenceList<T> {
         }
         return result;
     }
-    pub(super) fn find(&self, value: &T) -> (NodeLink<T>, std::cmp::Ordering) {
-        let mut begin = self.head.clone();
-        let mut end = self.tail.clone();
-
+    pub(super) fn find<CompareFn>(&self, cmp: CompareFn) -> SequenceBound<NodeLink<T>>
+    where
+        CompareFn: Fn(&T) -> std::cmp::Ordering,
+    {
+        self.find_from_bound(SequenceBound::None, cmp)
+    }
+    pub(super) fn find_from_bound<CompareFn>(
+        &self,
+        bound: SequenceBound<NodeLink<T>>,
+        cmp: CompareFn,
+    ) -> SequenceBound<NodeLink<T>>
+    where
+        CompareFn: Fn(&T) -> std::cmp::Ordering,
+    {
+        if self.is_empty() {
+            return SequenceBound::None;
+        }
+        let (mut begin, mut end) = match bound {
+            SequenceBound::None => (self.head.clone(), self.tail.clone()),
+            SequenceBound::Equal(link) => return SequenceBound::Equal(link),
+            SequenceBound::Upper(link) | SequenceBound::UpperTail(link) => {
+                (self.head.clone(), link)
+            }
+            SequenceBound::Lower(link) | SequenceBound::LowerHead(link) => {
+                (link, self.tail.clone())
+            }
+        };
         loop {
             begin = match begin.as_ref() {
-                Some(node) => match node.value.cmp(value) {
+                Some(node) => match cmp(&node.value) {
                     std::cmp::Ordering::Less => node.next.clone(),
-                    std::cmp::Ordering::Equal => return (begin.clone(), std::cmp::Ordering::Equal),
+                    std::cmp::Ordering::Equal => return SequenceBound::Equal(begin),
                     std::cmp::Ordering::Greater => {
-                        return (begin.clone(), std::cmp::Ordering::Less);
+                        if begin.eq(&self.tail) {
+                            return SequenceBound::UpperTail(begin);
+                        } else {
+                            return SequenceBound::Upper(begin);
+                        }
                     }
                 },
-                None => return (self.tail.clone(), std::cmp::Ordering::Greater),
+                None => return SequenceBound::UpperTail(self.tail.clone()),
             };
             end = match end.as_ref() {
-                Some(node) => match node.value.cmp(value) {
+                Some(node) => match cmp(&node.value) {
                     std::cmp::Ordering::Greater => node.prev.clone(),
-                    std::cmp::Ordering::Equal => return (end.clone(), std::cmp::Ordering::Equal),
-                    std::cmp::Ordering::Less => return (end.clone(), std::cmp::Ordering::Greater),
+                    std::cmp::Ordering::Equal => return SequenceBound::Equal(end),
+                    std::cmp::Ordering::Less => {
+                        if end.eq(&self.head) {
+                            return SequenceBound::LowerHead(end);
+                        } else {
+                            return SequenceBound::Lower(end);
+                        }
+                    }
                 },
-                None => return (self.head.clone(), std::cmp::Ordering::Less),
+                None => return SequenceBound::LowerHead(self.head.clone()),
             };
         }
+    }
+    pub(super) fn insert_at_bound(
+        &mut self,
+        bound: SequenceBound<NodeLink<T>>,
+        value: T,
+    ) -> (Option<T>, NodeLink<T>) {
+        let mut new_node = Node::from(value);
+        let new_link;
+
+        match bound {
+            SequenceBound::None => {
+                debug_assert!(self.is_empty());
+                self.head = NodeLink::from(new_node);
+                self.tail = self.head.clone();
+                new_link = self.head.clone();
+            }
+            SequenceBound::Upper(mut link) => {
+                let node = link.as_mut().unwrap();
+                let mut rep_link = node.prev.clone();
+
+                new_node.prev = rep_link.clone();
+                new_node.next = link.clone();
+                node.prev = NodeLink::from(new_node);
+
+                if let Some(rep_node) = rep_link.as_mut() {
+                    rep_node.next = node.prev.clone();
+                } else {
+                    self.head = node.prev.clone();
+                }
+                new_link = node.prev.clone();
+            }
+            SequenceBound::UpperTail(mut link) => {
+                let node = link.as_mut().unwrap();
+                node.next = NodeLink::from(new_node);
+                self.tail = node.next.clone();
+                new_link = node.next.clone();
+            }
+            SequenceBound::Equal(_) => return (Some(new_node.value), NodeLink::new()),
+            SequenceBound::Lower(mut link) => {
+                let node = link.as_mut().unwrap();
+                let mut rep_link = node.next.clone();
+
+                new_node.next = rep_link.clone();
+                new_node.prev = link.clone();
+                node.next = NodeLink::from(new_node);
+
+                if let Some(rep_node) = rep_link.as_mut() {
+                    rep_node.prev = node.next.clone();
+                } else {
+                    self.tail = node.next.clone();
+                }
+                new_link = node.next.clone();
+            }
+            SequenceBound::LowerHead(mut link) => {
+                let node = link.as_mut().unwrap();
+                node.prev = NodeLink::from(new_node);
+                self.head = node.prev.clone();
+                new_link = node.prev.clone();
+            }
+        };
+        self.len += 1;
+        return (None, new_link);
+    }
+    pub(super) fn remove_at_bound(&mut self, bound: SequenceBound<NodeLink<T>>) -> Option<T> {
+        if let SequenceBound::Equal(mut link) = bound {
+            let mut node = link.take().unwrap();
+
+            match (node.prev.as_mut(), node.next.as_mut()) {
+                (Some(prev_node), Some(next_node)) => {
+                    prev_node.next = node.next.clone();
+                    next_node.prev = node.prev.clone();
+                    self.len -= 1;
+                }
+                (Some(prev_node), None) => {
+                    prev_node.next = NodeLink::new();
+                    self.tail = node.prev.clone();
+                    self.len -= 1;
+                }
+                (None, Some(next_node)) => {
+                    next_node.prev = NodeLink::new();
+                    self.head = node.next.clone();
+                    self.len -= 1;
+                }
+                (None, None) => {
+                    self.head = NodeLink::new();
+                    self.tail = NodeLink::new();
+                    self.len = 0;
+                }
+            };
+            return Some(node.value);
+        }
+        return None;
     }
 }
 impl<T: Ord + Debug> Debug for SequenceList<T> {
@@ -71,6 +196,11 @@ impl<T: Ord> Eq for SequenceList<T> {}
 impl<T: Ord> PartialEq for SequenceList<T> {
     fn eq(&self, other: &Self) -> bool {
         if self.len.ne(&other.len) {
+            return false;
+        }
+        if self.lower_bound().ne(&other.lower_bound())
+            || self.upper_bound().ne(&other.upper_bound())
+        {
             return false;
         }
         let mut lhs = self.head.clone();
@@ -101,85 +231,21 @@ impl<T: Ord> Sequence<T> for SequenceList<T> {
     fn lower_bound(&self) -> Option<&'_ T> {
         self.head.as_ref().map(|item| &item.value)
     }
+    fn lower_bound_mut(&mut self) -> Option<&'_ mut T> {
+        self.head.as_mut().map(|item| &mut item.value)
+    }
     fn upper_bound(&self) -> Option<&'_ T> {
         self.tail.as_ref().map(|item| &item.value)
     }
+    fn upper_bound_mut(&mut self) -> Option<&'_ mut T> {
+        self.tail.as_mut().map(|item| &mut item.value)
+    }
     fn insert(&mut self, value: T) -> Option<T> {
-        let (mut link, dir) = self.find(&value);
-        let mut new_node = Node::from(value);
-
-        match (link.as_mut(), dir) {
-            (None, _) => {
-                debug_assert!(self.is_empty());
-                self.head = NodeLink::from(new_node);
-                self.tail = self.head.clone();
-                self.len = 1;
-                return None;
-            }
-            (Some(node), std::cmp::Ordering::Less) => {
-                let mut rep_link = node.prev.clone();
-
-                new_node.prev = rep_link.clone();
-                new_node.next = link.clone();
-                node.prev = NodeLink::from(new_node);
-
-                if let Some(rep_node) = rep_link.as_mut() {
-                    rep_node.next = node.prev.clone();
-                } else {
-                    self.head = node.prev.clone();
-                }
-                self.len += 1;
-                return None;
-            }
-            (Some(_), std::cmp::Ordering::Equal) => return Some(new_node.value),
-            (Some(node), std::cmp::Ordering::Greater) => {
-                let mut rep_link = node.next.clone();
-
-                new_node.next = rep_link.clone();
-                new_node.prev = link.clone();
-                node.next = NodeLink::from(new_node);
-
-                if let Some(rep_node) = rep_link.as_mut() {
-                    rep_node.prev = node.next.clone();
-                } else {
-                    self.tail = node.next.clone();
-                }
-                self.len += 1;
-                return None;
-            }
-        };
+        self.insert_at_bound(self.find(|item| value.cmp(item)), value)
+            .0
     }
     fn remove(&mut self, value: &T) -> Option<T> {
-        let (mut link, dir) = self.find(&value);
-
-        if dir == std::cmp::Ordering::Equal && !link.is_empty() {
-            let mut node = link.take().unwrap();
-
-            match (node.prev.as_mut(), node.next.as_mut()) {
-                (Some(prev_node), Some(next_node)) => {
-                    prev_node.next = node.next.clone();
-                    next_node.prev = node.prev.clone();
-                    self.len -= 1;
-                }
-                (Some(prev_node), None) => {
-                    prev_node.next = NodeLink::new();
-                    self.tail = node.prev.clone();
-                    self.len -= 1;
-                }
-                (None, Some(next_node)) => {
-                    next_node.prev = NodeLink::new();
-                    self.head = node.next.clone();
-                    self.len -= 1;
-                }
-                (None, None) => {
-                    self.head = NodeLink::new();
-                    self.tail = NodeLink::new();
-                    self.len = 0;
-                }
-            };
-            return Some(node.value);
-        }
-        return None;
+        self.remove_at_bound(self.find(|item| value.cmp(item)))
     }
     fn pop_lower_bound(&mut self) -> Option<T> {
         if let Some(mut node) = self.head.take() {
@@ -215,16 +281,35 @@ impl<T: Ord> Sequence<T> for SequenceList<T> {
         }
         return None;
     }
+    fn find_bound(&self, value: &T) -> SequenceBound<&T> {
+        match self.find(|item| value.cmp(item)) {
+            SequenceBound::None => SequenceBound::None,
+            SequenceBound::Equal(item) => item.as_ref().map_or(SequenceBound::None, |item| {
+                SequenceBound::Equal(&item.value)
+            }),
+            SequenceBound::Upper(item) => item.as_ref().map_or(SequenceBound::None, |item| {
+                SequenceBound::Upper(&item.value)
+            }),
+            SequenceBound::UpperTail(item) => item.as_ref().map_or(SequenceBound::None, |item| {
+                SequenceBound::UpperTail(&item.value)
+            }),
+            SequenceBound::Lower(item) => item.as_ref().map_or(SequenceBound::None, |item| {
+                SequenceBound::Lower(&item.value)
+            }),
+            SequenceBound::LowerHead(item) => item.as_ref().map_or(SequenceBound::None, |item| {
+                SequenceBound::LowerHead(&item.value)
+            }),
+        }
+    }
 }
 impl<T: Ord> Ord for SequenceList<T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.compare(other)
-            .expect("BlockList is empty or overlapping!")
     }
 }
 impl<T: Ord> PartialOrd for SequenceList<T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.compare(other)
+        Some(self.compare(other))
     }
 }
 impl<T: Ord> Drop for SequenceList<T> {
@@ -327,12 +412,7 @@ mod tests {
         let mut seq = SequenceList::new();
 
         assert_eq!(seq.insert(3), None);
-        assert_eq!(seq.find(&4).0.is_empty(), false);
-        assert_eq!(seq.find(&4).1, std::cmp::Ordering::Greater);
-        assert_eq!(
-            seq.find(&4).0.as_ref().map(|item| item.value.clone()),
-            Some(3)
-        );
+        assert_eq!(seq.find_bound(&4), SequenceBound::Lower(&3));
         assert_eq!(seq.insert(4), None);
         assert_eq!(seq.insert(1), None);
         assert_eq!(seq.len(), 3);
@@ -383,6 +463,21 @@ mod tests {
         assert_eq!(seq.pop_upper_bound(), Some(-50));
         assert!(seq.is_empty());
         assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![]);
+    }
+
+    #[test]
+    fn test_find_bound() {
+        let empty_block = SequenceList::<i32>::new();
+
+        assert_eq!(empty_block.find_bound(&0), SequenceBound::None);
+
+        let block: SequenceList<i32> = [0, 50, -50].into_iter().collect();
+
+        assert_eq!(block.find_bound(&0), SequenceBound::Equal(&0));
+        assert_eq!(block.find_bound(&-100), SequenceBound::LowerHead(&-50));
+        assert_eq!(block.find_bound(&100), SequenceBound::UpperTail(&50));
+        assert_eq!(block.find_bound(&-10), SequenceBound::Lower(&0));
+        assert_eq!(block.find_bound(&10), SequenceBound::Upper(&0));
     }
 
     #[test]

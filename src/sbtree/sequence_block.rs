@@ -1,4 +1,4 @@
-use super::sequence::Sequence;
+use super::sequence::{Sequence, SequenceBound};
 use std::{fmt::Debug, mem::MaybeUninit};
 
 const BLOCK_SIZE: usize = 6;
@@ -46,11 +46,23 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
         }
         unsafe { Some(self.values[0].assume_init_ref()) }
     }
+    fn lower_bound_mut(&mut self) -> Option<&'_ mut T> {
+        if self.is_empty() {
+            return None;
+        }
+        unsafe { Some(self.values[0].assume_init_mut()) }
+    }
     fn upper_bound(&self) -> Option<&'_ T> {
         if self.is_empty() {
             return None;
         }
         unsafe { Some(self.values[self.last_index()].assume_init_ref()) }
+    }
+    fn upper_bound_mut(&mut self) -> Option<&'_ mut T> {
+        if self.is_empty() {
+            return None;
+        }
+        unsafe { Some(self.values[self.last_index()].assume_init_mut()) }
     }
     fn insert(&mut self, value: T) -> Option<T> {
         if self.is_full() {
@@ -136,6 +148,37 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
         self.len = last;
         return Some(hold_value);
     }
+    fn find_bound(&self, value: &T) -> SequenceBound<&T> {
+        if self.is_empty() {
+            return SequenceBound::None;
+        }
+        let values = self.to_vec();
+
+        match values.binary_search(&value) {
+            Ok(index) => SequenceBound::Equal(values[index]),
+            Err(index) => {
+                let stored_value = values[index];
+
+                match stored_value.cmp(value) {
+                    std::cmp::Ordering::Equal => SequenceBound::Equal(stored_value),
+                    std::cmp::Ordering::Less => {
+                        if index == 0 {
+                            SequenceBound::LowerHead(stored_value)
+                        } else {
+                            SequenceBound::Lower(stored_value)
+                        }
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if index == (self.len - 1) {
+                            SequenceBound::UpperTail(stored_value)
+                        } else {
+                            SequenceBound::Upper(stored_value)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 impl<T: Debug + Ord> Debug for SequenceBlock<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -163,14 +206,15 @@ impl<T: Ord> PartialEq for SequenceBlock<T> {
 }
 impl<T: Ord> Ord for SequenceBlock<T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.compare(other).expect("Block is empty or overlapping!")
+        self.compare(other)
     }
 }
 impl<T: Ord> PartialOrd for SequenceBlock<T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.compare(other)
+        Some(self.compare(other))
     }
 }
+
 impl<T: Ord> From<[T; BLOCK_SIZE]> for SequenceBlock<T> {
     fn from(value: [T; BLOCK_SIZE]) -> Self {
         value.into_iter().collect()
@@ -278,7 +322,22 @@ mod tests {
     }
 
     #[test]
-    fn test_compare() {
+    fn test_find_bound() {
+        let empty_block = SequenceBlock::<i32>::new();
+
+        assert_eq!(empty_block.find_bound(&0), SequenceBound::None);
+
+        let block: SequenceBlock<i32> = [0, 50, -50].into_iter().collect();
+
+        assert_eq!(block.find_bound(&0), SequenceBound::Equal(&0));
+        assert_eq!(block.find_bound(&-100), SequenceBound::LowerHead(&-50));
+        assert_eq!(block.find_bound(&100), SequenceBound::UpperTail(&50));
+        assert_eq!(block.find_bound(&-10), SequenceBound::Lower(&0));
+        assert_eq!(block.find_bound(&10), SequenceBound::Upper(&0));
+    }
+
+    #[test]
+    fn test_equals() {
         assert_ne!(
             SequenceBlock::<i32>::from(vec![1, 2, 3]),
             SequenceBlock::<i32>::from(vec![1, 3]),

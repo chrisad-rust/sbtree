@@ -1,4 +1,4 @@
-use std::{fmt::Debug, mem::ManuallyDrop};
+use std::fmt::Debug;
 
 #[derive(Debug, Clone)]
 pub struct Node<T> {
@@ -73,7 +73,7 @@ mod tests {
 
     #[test]
     fn link() {
-        let mut link = NodeLink::new();
+        let link;
         {
             let mut link_a = NodeLink::from(Node::from(5));
 
