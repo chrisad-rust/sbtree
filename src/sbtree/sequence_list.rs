@@ -69,10 +69,10 @@ impl<T: Ord> SequenceList<T> {
                     std::cmp::Ordering::Less => node.next.clone(),
                     std::cmp::Ordering::Equal => return SequenceBound::Equal(begin),
                     std::cmp::Ordering::Greater => {
-                        if begin.eq(&self.tail) {
-                            return SequenceBound::UpperTail(begin);
+                        if begin.eq(&self.head) {
+                            return SequenceBound::LowerHead(self.head.clone());
                         } else {
-                            return SequenceBound::Upper(begin);
+                            return SequenceBound::Lower(begin);
                         }
                     }
                 },
@@ -83,10 +83,10 @@ impl<T: Ord> SequenceList<T> {
                     std::cmp::Ordering::Greater => node.prev.clone(),
                     std::cmp::Ordering::Equal => return SequenceBound::Equal(end),
                     std::cmp::Ordering::Less => {
-                        if end.eq(&self.head) {
-                            return SequenceBound::LowerHead(end);
+                        if end.eq(&self.tail) {
+                            return SequenceBound::UpperTail(self.tail.clone());
                         } else {
-                            return SequenceBound::Lower(end);
+                            return SequenceBound::Upper(end);
                         }
                     }
                 },
@@ -111,28 +111,6 @@ impl<T: Ord> SequenceList<T> {
             }
             SequenceBound::Upper(mut link) => {
                 let node = link.as_mut().unwrap();
-                let mut rep_link = node.prev.clone();
-
-                new_node.prev = rep_link.clone();
-                new_node.next = link.clone();
-                node.prev = NodeLink::from(new_node);
-
-                if let Some(rep_node) = rep_link.as_mut() {
-                    rep_node.next = node.prev.clone();
-                } else {
-                    self.head = node.prev.clone();
-                }
-                new_link = node.prev.clone();
-            }
-            SequenceBound::UpperTail(mut link) => {
-                let node = link.as_mut().unwrap();
-                node.next = NodeLink::from(new_node);
-                self.tail = node.next.clone();
-                new_link = node.next.clone();
-            }
-            SequenceBound::Equal(_) => return (Some(new_node.value), NodeLink::new()),
-            SequenceBound::Lower(mut link) => {
-                let node = link.as_mut().unwrap();
                 let mut rep_link = node.next.clone();
 
                 new_node.next = rep_link.clone();
@@ -146,8 +124,32 @@ impl<T: Ord> SequenceList<T> {
                 }
                 new_link = node.next.clone();
             }
+            SequenceBound::UpperTail(mut link) => {
+                let node = link.as_mut().unwrap();
+                new_node.prev = link.clone();
+                node.next = NodeLink::from(new_node);
+                self.tail = node.next.clone();
+                new_link = node.next.clone();
+            }
+            SequenceBound::Equal(_) => return (Some(new_node.value), NodeLink::new()),
+            SequenceBound::Lower(mut link) => {
+                let node = link.as_mut().unwrap();
+                let mut rep_link = node.prev.clone();
+
+                new_node.prev = rep_link.clone();
+                new_node.next = link.clone();
+                node.prev = NodeLink::from(new_node);
+
+                if let Some(rep_node) = rep_link.as_mut() {
+                    rep_node.next = node.prev.clone();
+                } else {
+                    self.head = node.prev.clone();
+                }
+                new_link = node.prev.clone();
+            }
             SequenceBound::LowerHead(mut link) => {
                 let node = link.as_mut().unwrap();
+                new_node.next = link.clone();
                 node.prev = NodeLink::from(new_node);
                 self.head = node.prev.clone();
                 new_link = node.prev.clone();
@@ -187,40 +189,6 @@ impl<T: Ord> SequenceList<T> {
         return None;
     }
 }
-impl<T: Ord + Debug> Debug for SequenceList<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:?}", self.to_vec())
-    }
-}
-impl<T: Ord> Eq for SequenceList<T> {}
-impl<T: Ord> PartialEq for SequenceList<T> {
-    fn eq(&self, other: &Self) -> bool {
-        if self.len.ne(&other.len) {
-            return false;
-        }
-        if self.lower_bound().ne(&other.lower_bound())
-            || self.upper_bound().ne(&other.upper_bound())
-        {
-            return false;
-        }
-        let mut lhs = self.head.clone();
-        let mut rhs = other.head.clone();
-
-        while let Some(lhs_node) = lhs.as_ref() {
-            match rhs.as_ref() {
-                Some(rhs_node) => {
-                    if lhs_node.value.ne(&rhs_node.value) {
-                        return false;
-                    }
-                    lhs = lhs_node.next.clone();
-                    rhs = rhs_node.next.clone();
-                }
-                None => return false,
-            };
-        }
-        return true;
-    }
-}
 impl<T: Ord> Sequence<T> for SequenceList<T> {
     fn len(&self) -> usize {
         self.len
@@ -241,11 +209,11 @@ impl<T: Ord> Sequence<T> for SequenceList<T> {
         self.tail.as_mut().map(|item| &mut item.value)
     }
     fn insert(&mut self, value: T) -> Option<T> {
-        self.insert_at_bound(self.find(|item| value.cmp(item)), value)
+        self.insert_at_bound(self.find(|item| item.cmp(&value)), value)
             .0
     }
     fn remove(&mut self, value: &T) -> Option<T> {
-        self.remove_at_bound(self.find(|item| value.cmp(item)))
+        self.remove_at_bound(self.find(|item| item.cmp(value)))
     }
     fn pop_lower_bound(&mut self) -> Option<T> {
         if let Some(mut node) = self.head.take() {
@@ -282,7 +250,7 @@ impl<T: Ord> Sequence<T> for SequenceList<T> {
         return None;
     }
     fn find_bound(&self, value: &T) -> SequenceBound<&T> {
-        match self.find(|item| value.cmp(item)) {
+        match self.find(|item| item.cmp(value)) {
             SequenceBound::None => SequenceBound::None,
             SequenceBound::Equal(item) => item.as_ref().map_or(SequenceBound::None, |item| {
                 SequenceBound::Equal(&item.value)
@@ -300,6 +268,40 @@ impl<T: Ord> Sequence<T> for SequenceList<T> {
                 SequenceBound::LowerHead(&item.value)
             }),
         }
+    }
+}
+impl<T: Ord + Debug> Debug for SequenceList<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.to_vec())
+    }
+}
+impl<T: Ord> Eq for SequenceList<T> {}
+impl<T: Ord> PartialEq for SequenceList<T> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len.ne(&other.len) {
+            return false;
+        }
+        if self.lower_bound().ne(&other.lower_bound())
+            || self.upper_bound().ne(&other.upper_bound())
+        {
+            return false;
+        }
+        let mut lhs = self.head.clone();
+        let mut rhs = other.head.clone();
+
+        while let Some(lhs_node) = lhs.as_ref() {
+            match rhs.as_ref() {
+                Some(rhs_node) => {
+                    if lhs_node.value.ne(&rhs_node.value) {
+                        return false;
+                    }
+                    lhs = lhs_node.next.clone();
+                    rhs = rhs_node.next.clone();
+                }
+                None => return false,
+            };
+        }
+        return true;
     }
 }
 impl<T: Ord> Ord for SequenceList<T> {
@@ -411,11 +413,29 @@ mod tests {
     fn test_insert() {
         let mut seq = SequenceList::new();
 
-        assert_eq!(seq.insert(3), None);
-        assert_eq!(seq.find_bound(&4), SequenceBound::Lower(&3));
-        assert_eq!(seq.insert(4), None);
-        assert_eq!(seq.insert(1), None);
-        assert_eq!(seq.len(), 3);
+        assert_eq!(seq.insert(10), None);
+        assert_eq!(seq.lower_bound(), Some(&10));
+        assert_eq!(seq.upper_bound(), Some(&10));
+        assert_eq!(seq.find_bound(&5), SequenceBound::LowerHead(&10));
+        assert_eq!(seq.insert(5), None);
+        assert_eq!(seq.lower_bound(), Some(&5));
+        assert_eq!(seq.upper_bound(), Some(&10));
+        assert_eq!(seq.find_bound(&15), SequenceBound::UpperTail(&10));
+        assert_eq!(seq.insert(15), None);
+        assert_eq!(seq.lower_bound(), Some(&5));
+        assert_eq!(seq.upper_bound(), Some(&15));
+        assert_eq!(seq.find_bound(&7), SequenceBound::Lower(&10));
+        assert_eq!(seq.insert(7), None);
+        assert_eq!(seq.lower_bound(), Some(&5));
+        assert_eq!(seq.upper_bound(), Some(&15));
+        assert_eq!(seq.find_bound(&12), SequenceBound::Upper(&10));
+        assert_eq!(seq.insert(12), None);
+        assert_eq!(seq.lower_bound(), Some(&5));
+        assert_eq!(seq.upper_bound(), Some(&15));
+        assert_eq!(seq.find_bound(&10), SequenceBound::Equal(&10));
+        assert_eq!(seq.insert(10), Some(10));
+        assert_eq!(seq.len(), 5);
+        assert_eq!(seq, SequenceList::from(vec![5, 7, 10, 12, 15]));
     }
 
     #[test]
@@ -491,24 +511,24 @@ mod tests {
             SequenceList::<i32>::from(vec![9, 7, 6]),
         );
         assert_eq!(
-            SequenceList::<i32>::from(vec![1, 2, 3])
-                .partial_cmp(&SequenceList::<i32>::from(vec![])),
-            None
+            SequenceList::<i32>::from(vec![1, 2, 3]).cmp(&SequenceList::<i32>::from(vec![])),
+            std::cmp::Ordering::Greater
         );
         assert_eq!(
-            SequenceList::<i32>::from(vec![1, 3])
-                .partial_cmp(&SequenceList::<i32>::from(vec![1, 2, 3])),
-            None
+            SequenceList::<i32>::from(vec![1, 3]).cmp(&SequenceList::<i32>::from(vec![1, 2, 3])),
+            std::cmp::Ordering::Equal
         );
         assert_eq!(
-            SequenceList::<i32>::from(vec![5, 15])
-                .partial_cmp(&SequenceList::<i32>::from(vec![0, 10])),
-            None
+            SequenceList::<i32>::from(vec![5, 15]).cmp(&SequenceList::<i32>::from(vec![0, 10])),
+            std::cmp::Ordering::Greater
         );
         assert_eq!(
-            SequenceList::<i32>::from(vec![5, 15])
-                .partial_cmp(&SequenceList::<i32>::from(vec![10, 20])),
-            None
+            SequenceList::<i32>::from(vec![5, 15]).cmp(&SequenceList::<i32>::from(vec![10, 20])),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            SequenceList::<i32>::from(vec![3, 6, 9]),
+            SequenceList::<i32>::from(vec![9, 3, 6])
         );
         assert_eq!(
             SequenceList::<i32>::from(vec![3, 6, 9]).cmp(&SequenceList::<i32>::from(vec![9, 3, 6])),

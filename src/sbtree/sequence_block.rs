@@ -157,23 +157,21 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
         match values.binary_search(&value) {
             Ok(index) => SequenceBound::Equal(values[index]),
             Err(index) => {
-                let stored_value = values[index];
+                if index >= self.len {
+                    SequenceBound::UpperTail(values.last().unwrap())
+                } else {
+                    let stored_value = values[index];
 
-                match stored_value.cmp(value) {
-                    std::cmp::Ordering::Equal => SequenceBound::Equal(stored_value),
-                    std::cmp::Ordering::Less => {
-                        if index == 0 {
-                            SequenceBound::LowerHead(stored_value)
-                        } else {
-                            SequenceBound::Lower(stored_value)
+                    match stored_value.cmp(value) {
+                        std::cmp::Ordering::Equal => SequenceBound::Equal(stored_value),
+                        std::cmp::Ordering::Greater => {
+                            if index == 0 {
+                                SequenceBound::LowerHead(stored_value)
+                            } else {
+                                SequenceBound::Lower(stored_value)
+                            }
                         }
-                    }
-                    std::cmp::Ordering::Greater => {
-                        if index == (self.len - 1) {
-                            SequenceBound::UpperTail(stored_value)
-                        } else {
-                            SequenceBound::Upper(stored_value)
-                        }
+                        std::cmp::Ordering::Less => SequenceBound::Upper(stored_value),
                     }
                 }
             }
@@ -333,7 +331,7 @@ mod tests {
         assert_eq!(block.find_bound(&-100), SequenceBound::LowerHead(&-50));
         assert_eq!(block.find_bound(&100), SequenceBound::UpperTail(&50));
         assert_eq!(block.find_bound(&-10), SequenceBound::Lower(&0));
-        assert_eq!(block.find_bound(&10), SequenceBound::Upper(&0));
+        assert_eq!(block.find_bound(&10), SequenceBound::Lower(&50));
     }
 
     #[test]
@@ -347,24 +345,20 @@ mod tests {
             SequenceBlock::<i32>::from(vec![9, 7, 6]),
         );
         assert_eq!(
-            SequenceBlock::<i32>::from(vec![1, 2, 3])
-                .partial_cmp(&SequenceBlock::<i32>::from(vec![])),
-            None
+            SequenceBlock::<i32>::from(vec![1, 2, 3]).cmp(&SequenceBlock::<i32>::from(vec![])),
+            std::cmp::Ordering::Greater
         );
         assert_eq!(
-            SequenceBlock::<i32>::from(vec![1, 3])
-                .partial_cmp(&SequenceBlock::<i32>::from(vec![1, 2, 3])),
-            None
+            SequenceBlock::<i32>::from(vec![1, 3]).cmp(&SequenceBlock::<i32>::from(vec![1, 2, 3])),
+            std::cmp::Ordering::Equal
         );
         assert_eq!(
-            SequenceBlock::<i32>::from(vec![5, 15])
-                .partial_cmp(&SequenceBlock::<i32>::from(vec![0, 10])),
-            None
+            SequenceBlock::<i32>::from(vec![5, 15]).cmp(&SequenceBlock::<i32>::from(vec![0, 10])),
+            std::cmp::Ordering::Greater
         );
         assert_eq!(
-            SequenceBlock::<i32>::from(vec![5, 15])
-                .partial_cmp(&SequenceBlock::<i32>::from(vec![10, 20])),
-            None
+            SequenceBlock::<i32>::from(vec![5, 15]).cmp(&SequenceBlock::<i32>::from(vec![10, 20])),
+            std::cmp::Ordering::Less
         );
         assert_eq!(
             SequenceBlock::<i32>::from(vec![3, 6, 9])

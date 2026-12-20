@@ -91,7 +91,7 @@ pub trait Sequence<T: Ord>: Eq + IntoIterator<Item = T> {
     fn find_bound(&self, value: &T) -> SequenceBound<&T>;
 
     fn compare(&self, other: &Self) -> std::cmp::Ordering {
-        if self.is_empty() || other.is_empty() {
+        if self.is_empty() && other.is_empty() {
             return std::cmp::Ordering::Equal;
         }
         if self.len() == other.len() && self.eq(other) {
