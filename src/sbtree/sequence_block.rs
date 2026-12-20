@@ -178,6 +178,11 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
         }
     }
 }
+impl<T: Ord> Drop for SequenceBlock<T> {
+    fn drop(&mut self) {
+        while self.pop_upper_bound().is_some() {}
+    }
+}
 impl<T: Debug + Ord> Debug for SequenceBlock<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?}", self.to_vec())
@@ -230,8 +235,8 @@ impl<T: Ord> IntoIterator for SequenceBlock<T> {
         fn(MaybeUninit<T>) -> T,
     >;
 
-    fn into_iter(self) -> Self::IntoIter {
-        self.values
+    fn into_iter(mut self) -> Self::IntoIter {
+        std::mem::replace(&mut self.values, Box::new_uninit_slice(BLOCK_SIZE))
             .into_iter()
             .take(self.len)
             .map(|item| unsafe { item.assume_init() })

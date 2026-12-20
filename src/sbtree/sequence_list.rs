@@ -316,7 +316,7 @@ impl<T: Ord> PartialOrd for SequenceList<T> {
 }
 impl<T: Ord> Drop for SequenceList<T> {
     fn drop(&mut self) {
-        while let Some(_) = self.pop_lower_bound() {}
+        while self.pop_lower_bound().is_some() {}
         self.head = NodeLink::new();
         self.tail = NodeLink::new();
         self.len = 0;

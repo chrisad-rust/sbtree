@@ -39,15 +39,9 @@ impl<T> NodeLink<T> {
         self.0.as_mut().map(|item| unsafe { item.as_mut() })
     }
     pub fn take(&mut self) -> Option<Node<T>> {
-        if let Some(node) = self.0.take() {
-            let value = unsafe { node.read() };
-            unsafe {
-                node.drop_in_place();
-            }
-            Some(value)
-        } else {
-            None
-        }
+        self.0
+            .take()
+            .map(|item| Box::take(unsafe { Box::from_non_null(item) }).0)
     }
 }
 impl<T> Clone for NodeLink<T> {

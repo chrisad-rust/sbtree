@@ -74,7 +74,7 @@ impl<T: Ord> IndexLayer<T> {
         self.layer
     }
     pub fn spaces(&self) -> usize {
-        self.indices.len().div_ceil(2usize) + 2usize
+        self.indices.capacity() * 2usize
     }
     pub fn find_bound(&self, prev_bound: &IndexNodeBound<T>, value: &T) -> IndexNodeBound<T> {
         let index = match &prev_bound.bound {
@@ -148,8 +148,7 @@ impl<T: Ord> IndexLayer<T> {
         }
         match from {
             IndexRebalanceFrom::PrevLayer(prev_layer) => {
-                let link_shift = new_len.div_ceil(self.spaces()).div_ceil(2usize);
-
+                let link_shift = new_len.div(self.spaces());
                 self.indices.clear();
 
                 for i in 0..prev_layer.indices.len() {
@@ -162,6 +161,9 @@ impl<T: Ord> IndexLayer<T> {
                     let mut prev_link_shift_iter = 1;
 
                     loop {
+                        if prev_link.is_empty() {
+                            return false;
+                        }
                         if !ignore_link(&prev_link) {
                             if prev_link_shift_iter == link_shift {
                                 break;
@@ -176,6 +178,9 @@ impl<T: Ord> IndexLayer<T> {
                     let mut next_link_shift_iter = 1;
 
                     loop {
+                        if next_link.is_empty() {
+                            return false;
+                        }
                         if !ignore_link(&next_link) {
                             if next_link_shift_iter == link_shift {
                                 break;
@@ -186,9 +191,6 @@ impl<T: Ord> IndexLayer<T> {
                             .as_ref()
                             .map(|item| item.next.clone())
                             .unwrap_or(NodeLink::new());
-                    }
-                    if prev_link.is_empty() || next_link.is_empty() {
-                        return false;
                     }
                     self.indices.push(prev_link);
                     self.indices.push(next_link);
@@ -257,5 +259,87 @@ impl<T: Ord> IndexLayer<T> {
                 return true;
             }
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::vec;
+
+    use super::*;
+    use crate::sbtree::SequenceList;
+
+    fn create_store<T: Ord>(data: impl Iterator<Item = T>) -> SequenceList<SequenceBlock<T>> {
+        let mut store = SequenceList::new();
+
+        for item in data {
+            store.insert(SequenceBlock::from(vec![item]));
+        }
+        return store;
+    }
+    fn indices_to_vec<'a, T: Ord>(layer: &'a IndexLayer<T>) -> Vec<&'a T> {
+        layer.indices.iter().fold(
+            Vec::with_capacity(layer.indices.len()),
+            |mut result, item| {
+                let mut items = item.as_ref().unwrap().value.to_vec();
+                result.append(&mut items);
+                return result;
+            },
+        )
+    }
+
+    #[test]
+    fn test_inital_balance() {
+        let store = create_store(-100..100);
+        let center_link = store
+            .find(|item| item.lower_bound().cmp(&Some(&0)))
+            .value()
+            .unwrap()
+            .clone();
+        let layer1 = IndexLayer::first_layer(center_link);
+        assert_eq!(layer1.indices.len(), 1);
+        assert_eq!(layer1.spaces(), 2);
+        assert_eq!(indices_to_vec(&layer1), vec![&0]);
+
+        let layer2 = IndexLayer::next_layer(&layer1, store.len()).unwrap();
+        assert_eq!(layer2.indices.len(), 2);
+        assert_eq!(layer2.spaces(), 4);
+        assert_eq!(indices_to_vec(&layer2), vec![&-50, &50]);
+
+        let layer3 = IndexLayer::next_layer(&layer2, store.len()).unwrap();
+        assert_eq!(layer3.indices.len(), 4);
+        assert_eq!(layer3.spaces(), 8);
+        assert_eq!(indices_to_vec(&layer3), vec![&-75, &-25, &25, &75]);
+
+        let layer4 = IndexLayer::next_layer(&layer3, store.len()).unwrap();
+        assert_eq!(layer4.indices.len(), 8);
+        assert_eq!(layer4.spaces(), 16);
+        assert_eq!(
+            indices_to_vec(&layer4),
+            vec![&-87, &-63, &-37, &-13, &13, &37, &63, &87]
+        );
+        let layer5 = IndexLayer::next_layer(&layer4, store.len()).unwrap();
+        assert_eq!(layer5.indices.len(), 16);
+        assert_eq!(layer5.spaces(), 32);
+        assert_eq!(
+            indices_to_vec(&layer5),
+            vec![
+                &-93, &-81, &-69, &-57, &-43, &-31, &-19, &-7, &7, &19, &31, &43, &57, &69, &81,
+                &93
+            ]
+        );
+
+        let layer6 = IndexLayer::next_layer(&layer5, store.len()).unwrap();
+        assert_eq!(layer6.indices.len(), 32);
+        assert_eq!(layer6.spaces(), 64);
+        assert_eq!(
+            indices_to_vec(&layer6),
+            vec![
+                &-96, &-90, &-84, &-78, &-72, &-66, &-60, &-54, &-46, &-40, &-34, &-28, &-22, &-16,
+                &-10, &-4, &4, &10, &16, &22, &28, &34, &40, &46, &54, &60, &66, &72, &78, &84,
+                &90, &96
+            ]
+        );
+        assert_eq!(IndexLayer::next_layer(&layer6, store.len()), None);
     }
 }
