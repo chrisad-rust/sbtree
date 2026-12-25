@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, fmt::Debug};
+use std::fmt::Debug;
 
 pub enum SequenceBound<T> {
     None,
@@ -10,16 +10,6 @@ pub enum SequenceBound<T> {
 }
 impl<T> SequenceBound<T> {
     pub fn value(&self) -> Option<&'_ T> {
-        match self {
-            Self::None => None,
-            Self::Equal(value)
-            | Self::Upper(value)
-            | Self::UpperTail(value)
-            | Self::Lower(value)
-            | Self::LowerHead(value) => Some(value),
-        }
-    }
-    pub fn value_mut(&mut self) -> Option<&'_ mut T> {
         match self {
             Self::None => None,
             Self::Equal(value)

@@ -398,10 +398,6 @@ impl<T: Ord> IndexLayer<T> {
         }
         Some(index)
     }
-
-    fn len(&self) -> usize {
-        self.indices.len()
-    }
     fn spaces(&self) -> usize {
         self.indices.capacity() * 2usize
     }

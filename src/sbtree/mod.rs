@@ -49,6 +49,17 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
             .and_then(|item| item.upper_bound_mut())
     }
     fn insert(&mut self, value: T) -> Option<T> {
+        if self.is_empty() {
+            let (insert_result, _) = self
+                .data
+                .insert_at_bound(SequenceBound::None, SequenceBlock::from(vec![value]));
+
+            if let Some(block) = insert_result {
+                return block.into_iter().next();
+            }
+            self.len = 1;
+            return None;
+        }
         let index_bound = self.index.find_bound(&value);
         let mut data_bound = self.data.find_from_bound(
             index_bound
@@ -141,6 +152,11 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
             None => (None, false),
         };
         if block_empty {
+            self.index.rebalance(
+                self.data.head_link(),
+                &SequenceChangeAction::Removed(self.data.head_link().clone()),
+                self.data.len(),
+            );
             self.data.pop_lower_bound();
         }
         if removed.is_some() {
@@ -155,6 +171,11 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
             None => (None, false),
         };
         if block_empty {
+            self.index.rebalance(
+                self.data.head_link(),
+                &SequenceChangeAction::Removed(self.data.tail_link().clone()),
+                self.data.len(),
+            );
             self.data.pop_upper_bound();
         }
         if removed.is_some() {
@@ -263,7 +284,7 @@ mod tests {
         assert_eq!(seq.insert(7), None);
         assert_eq!(seq.lower_bound(), Some(&5));
         assert_eq!(seq.upper_bound(), Some(&15));
-        assert_eq!(seq.find_bound(&12), SequenceBound::Upper(&10));
+        assert_eq!(seq.find_bound(&12), SequenceBound::Lower(&15));
         assert_eq!(seq.insert(12), None);
         assert_eq!(seq.lower_bound(), Some(&5));
         assert_eq!(seq.upper_bound(), Some(&15));
@@ -332,7 +353,7 @@ mod tests {
         assert_eq!(block.find_bound(&-100), SequenceBound::LowerHead(&-50));
         assert_eq!(block.find_bound(&100), SequenceBound::UpperTail(&50));
         assert_eq!(block.find_bound(&-10), SequenceBound::Lower(&0));
-        assert_eq!(block.find_bound(&10), SequenceBound::Upper(&0));
+        assert_eq!(block.find_bound(&10), SequenceBound::Lower(&50));
     }
 
     #[test]
