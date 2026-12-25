@@ -4,7 +4,7 @@ mod sequence;
 mod sequence_block;
 mod sequence_list;
 
-use index_layer::{IndexLayer, IndexNodeBound, IndexRebalanceFrom};
+use index_layer::{LayeredIndex, SequenceChangeAction};
 use sequence::{Sequence, SequenceBound};
 use sequence_block::SequenceBlock;
 use sequence_list::{SequenceList, SequenceListIntoIter};
@@ -12,33 +12,17 @@ use sequence_list::{SequenceList, SequenceListIntoIter};
 #[derive(Debug, PartialEq, Eq)]
 pub struct SBtree<T: Ord> {
     data: SequenceList<SequenceBlock<T>>,
-    index: Vec<IndexLayer<T>>,
+    index: LayeredIndex<T>,
     len: usize,
 }
 
 impl<T: Ord> SBtree<T> {
-    const EMPTY_BOUND: IndexNodeBound<T> = IndexNodeBound::new();
-
     pub fn new() -> Self {
         Self {
             data: SequenceList::new(),
-            index: Vec::new(),
+            index: LayeredIndex::new(),
             len: 0,
         }
-    }
-    fn find_index_bound(&self, value: &T) -> Vec<IndexNodeBound<T>> {
-        let mut index_bounds = Vec::with_capacity(self.index.len());
-
-        for layer in self.index.iter() {
-            let next_index_bound =
-                layer.find_bound(index_bounds.last().unwrap_or(&Self::EMPTY_BOUND), value);
-
-            if next_index_bound.is_none() {
-                break;
-            }
-            index_bounds.push(next_index_bound);
-        }
-        return index_bounds;
     }
 }
 impl<T: Ord> Sequence<T> for SBtree<T> {
@@ -65,23 +49,13 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
             .and_then(|item| item.upper_bound_mut())
     }
     fn insert(&mut self, value: T) -> Option<T> {
-        let mut index_bounds = self.find_index_bound(&value);
-        let lookup_bound = match index_bounds.last() {
-            Some(value) => value.bound.clone(),
-            None => SequenceBound::None,
-        };
-        let mut data_bound =
-            self.data
-                .find_from_bound(lookup_bound, |item| match item.find_bound(&value) {
-                    SequenceBound::None => std::cmp::Ordering::Less,
-                    SequenceBound::Equal(_) => std::cmp::Ordering::Equal,
-                    SequenceBound::Upper(_) | SequenceBound::UpperTail(_) => {
-                        std::cmp::Ordering::Less
-                    }
-                    SequenceBound::Lower(_) | SequenceBound::LowerHead(_) => {
-                        std::cmp::Ordering::Greater
-                    }
-                });
+        let index_bound = self.index.find_bound(&value);
+        let mut data_bound = self.data.find_from_bound(
+            index_bound
+                .map(|item| item.bound)
+                .unwrap_or(SequenceBound::None),
+            |item| item.find_bound(&value).to_cmp_value(),
+        );
         let create_new_block = match &mut data_bound {
             SequenceBound::None | SequenceBound::Equal(_) => return Some(value),
             SequenceBound::Upper(link) | SequenceBound::UpperTail(link) => match link.as_mut() {
@@ -114,51 +88,31 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
             },
         };
         if let Some(value) = create_new_block {
-            let link = self
+            let (insert_result, new_block) = self
                 .data
-                .insert_at_bound(data_bound, SequenceBlock::from(vec![value]))
-                .1;
+                .insert_at_bound(data_bound, SequenceBlock::from(vec![value]));
 
-            for i in 0..index_bounds.len() {
-                if !self.index[i].rebalance(
-                    IndexRebalanceFrom::Bound(index_bounds.remove(i)),
-                    |_| false,
-                    self.data.len() - 1,
-                    self.data.len(),
-                ) {
-                    self.index.remove(i);
-                }
+            if let Some(block) = insert_result {
+                return block.into_iter().next();
             }
-            let new_layer = match self.index.last() {
-                Some(prev_index) => IndexLayer::next_layer(prev_index, self.data.len()),
-                None => Some(IndexLayer::first_layer(link)),
-            };
-            if let Some(layer) = new_layer {
-                self.index.push(layer);
-            }
+            self.index.rebalance(
+                self.data.head_link(),
+                &SequenceChangeAction::Added(new_block),
+                self.data.len(),
+            );
         }
         self.len += 1;
         return None;
     }
 
     fn remove(&mut self, value: &T) -> Option<T> {
-        let mut index_bounds = self.find_index_bound(&value);
-        let lookup_bound = match index_bounds.last() {
-            Some(value) => value.bound.clone(),
-            None => SequenceBound::None,
-        };
-        let data_bound =
-            self.data
-                .find_from_bound(lookup_bound, |item| match item.find_bound(&value) {
-                    SequenceBound::None => std::cmp::Ordering::Less,
-                    SequenceBound::Equal(_) => std::cmp::Ordering::Equal,
-                    SequenceBound::Upper(_) | SequenceBound::UpperTail(_) => {
-                        std::cmp::Ordering::Less
-                    }
-                    SequenceBound::Lower(_) | SequenceBound::LowerHead(_) => {
-                        std::cmp::Ordering::Greater
-                    }
-                });
+        let index_bounds = self.index.find_bound(value);
+        let data_bound = self.data.find_from_bound(
+            index_bounds
+                .map(|item| item.bound)
+                .unwrap_or(SequenceBound::None),
+            |item| item.find_bound(&value).to_cmp_value(),
+        );
         let SequenceBound::Equal(mut link) = data_bound else {
             return None;
         };
@@ -167,16 +121,11 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
         self.len -= 1;
 
         if remove_block {
-            for i in 0..index_bounds.len() {
-                if !self.index[i].rebalance(
-                    IndexRebalanceFrom::Bound(index_bounds.remove(i)),
-                    |item| link.eq(item),
-                    self.data.len(),
-                    self.data.len() - 1,
-                ) {
-                    self.index.remove(i);
-                }
-            }
+            self.index.rebalance(
+                self.data.head_link(),
+                &SequenceChangeAction::Removed(link.clone()),
+                self.data.len(),
+            );
             return self
                 .data
                 .remove_at_bound(SequenceBound::Equal(link))
@@ -215,27 +164,39 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
     }
 
     fn find_bound(&self, value: &T) -> SequenceBound<&T> {
-        let mut index_bounds = self.find_index_bound(value);
-        let lookup_bound = match index_bounds.pop() {
-            Some(value) => value.bound,
-            None => SequenceBound::None,
-        };
-        let data_bound =
-            self.data
-                .find_from_bound(lookup_bound, |item| match item.find_bound(value) {
-                    SequenceBound::None => std::cmp::Ordering::Less,
-                    SequenceBound::Equal(_) => std::cmp::Ordering::Equal,
-                    SequenceBound::Upper(_) | SequenceBound::UpperTail(_) => {
-                        std::cmp::Ordering::Less
-                    }
-                    SequenceBound::Lower(_) | SequenceBound::LowerHead(_) => {
-                        std::cmp::Ordering::Greater
-                    }
-                });
+        let index_bounds = self.index.find_bound(value);
+        let data_bound = self.data.find_from_bound(
+            index_bounds
+                .map(|item| item.bound)
+                .unwrap_or(SequenceBound::None),
+            |item| item.find_bound(value).to_cmp_value(),
+        );
         data_bound
             .value()
             .and_then(|item| item.as_ref())
             .map_or(SequenceBound::None, |item| item.value.find_bound(value))
+    }
+}
+impl<T: Ord> Ord for SBtree<T> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.compare(other)
+    }
+}
+impl<T: Ord> PartialOrd for SBtree<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.compare(other))
+    }
+}
+impl<T: Ord> From<Vec<T>> for SBtree<T> {
+    fn from(value: Vec<T>) -> Self {
+        value.into_iter().collect()
+    }
+}
+impl<T: Ord> FromIterator<T> for SBtree<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut seq = Self::new();
+        iter.into_iter().for_each(|item| _ = seq.insert(item));
+        return seq;
     }
 }
 impl<T: Ord> IntoIterator for SBtree<T> {
@@ -274,5 +235,147 @@ impl<T: Ord> Iterator for SBtreeIntoIterator<T> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::vec;
+
+    use super::*;
+
+    #[test]
+    fn test_insert() {
+        let mut seq = SBtree::new();
+
+        assert_eq!(seq.insert(10), None);
+        assert_eq!(seq.lower_bound(), Some(&10));
+        assert_eq!(seq.upper_bound(), Some(&10));
+        assert_eq!(seq.find_bound(&5), SequenceBound::LowerHead(&10));
+        assert_eq!(seq.insert(5), None);
+        assert_eq!(seq.lower_bound(), Some(&5));
+        assert_eq!(seq.upper_bound(), Some(&10));
+        assert_eq!(seq.find_bound(&15), SequenceBound::UpperTail(&10));
+        assert_eq!(seq.insert(15), None);
+        assert_eq!(seq.lower_bound(), Some(&5));
+        assert_eq!(seq.upper_bound(), Some(&15));
+        assert_eq!(seq.find_bound(&7), SequenceBound::Lower(&10));
+        assert_eq!(seq.insert(7), None);
+        assert_eq!(seq.lower_bound(), Some(&5));
+        assert_eq!(seq.upper_bound(), Some(&15));
+        assert_eq!(seq.find_bound(&12), SequenceBound::Upper(&10));
+        assert_eq!(seq.insert(12), None);
+        assert_eq!(seq.lower_bound(), Some(&5));
+        assert_eq!(seq.upper_bound(), Some(&15));
+        assert_eq!(seq.find_bound(&10), SequenceBound::Equal(&10));
+        assert_eq!(seq.insert(10), Some(10));
+        assert_eq!(seq.len(), 5);
+        assert_eq!(seq, SBtree::from(vec![5, 7, 10, 12, 15]));
+    }
+
+    #[test]
+    fn test_dublicate_insert() {
+        let mut seq: SBtree<i32> = [3].into_iter().collect();
+
+        assert_eq!(seq.len(), 1);
+        assert!(!seq.is_empty());
+        assert_eq!(seq.lower_bound().cloned(), Some(3));
+        assert_eq!(seq.upper_bound().cloned(), Some(3));
+        assert_eq!(seq.insert(3), Some(3));
+        assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![3]);
+    }
+
+    #[test]
+    fn test_remove_mid() {
+        let mut seq: SBtree<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
+
+        assert_eq!(seq.remove(&3), Some(3));
+        assert_eq!(seq.len(), 5);
+        assert!(!seq.is_empty());
+        assert_eq!(
+            seq.into_iter().collect::<Vec<i32>>(),
+            vec![-100, -50, 0, 50, 100]
+        );
+    }
+
+    #[test]
+    fn test_pop_lower_bound() {
+        let mut seq: SBtree<i32> = [0, 50, -50].into_iter().collect();
+
+        assert_eq!(seq.pop_lower_bound(), Some(-50));
+        assert_eq!(seq.pop_lower_bound(), Some(0));
+        assert_eq!(seq.pop_lower_bound(), Some(50));
+        assert!(seq.is_empty());
+        assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![]);
+    }
+
+    #[test]
+    fn test_pop_upper_bound() {
+        let mut seq: SBtree<i32> = [0, 50, -50].into_iter().collect();
+
+        assert_eq!(seq.pop_upper_bound(), Some(50));
+        assert_eq!(seq.pop_upper_bound(), Some(0));
+        assert_eq!(seq.pop_upper_bound(), Some(-50));
+        assert!(seq.is_empty());
+        assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![]);
+    }
+
+    #[test]
+    fn test_find_bound() {
+        let empty_block = SBtree::<i32>::new();
+
+        assert_eq!(empty_block.find_bound(&0), SequenceBound::None);
+
+        let block: SBtree<i32> = [0, 50, -50].into_iter().collect();
+
+        assert_eq!(block.find_bound(&0), SequenceBound::Equal(&0));
+        assert_eq!(block.find_bound(&-100), SequenceBound::LowerHead(&-50));
+        assert_eq!(block.find_bound(&100), SequenceBound::UpperTail(&50));
+        assert_eq!(block.find_bound(&-10), SequenceBound::Lower(&0));
+        assert_eq!(block.find_bound(&10), SequenceBound::Upper(&0));
+    }
+
+    #[test]
+    fn test_compare() {
+        assert_ne!(
+            SBtree::<i32>::from(vec![1, 2, 3]),
+            SBtree::<i32>::from(vec![1, 3]),
+        );
+        assert_eq!(
+            SBtree::<i32>::from(vec![7, 6, 9]),
+            SBtree::<i32>::from(vec![9, 7, 6]),
+        );
+        assert_eq!(
+            SBtree::<i32>::from(vec![1, 2, 3]).cmp(&SBtree::<i32>::from(vec![])),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            SBtree::<i32>::from(vec![1, 3]).cmp(&SBtree::<i32>::from(vec![1, 2, 3])),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            SBtree::<i32>::from(vec![5, 15]).cmp(&SBtree::<i32>::from(vec![0, 10])),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            SBtree::<i32>::from(vec![5, 15]).cmp(&SBtree::<i32>::from(vec![10, 20])),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            SBtree::<i32>::from(vec![3, 6, 9]),
+            SBtree::<i32>::from(vec![9, 3, 6])
+        );
+        assert_eq!(
+            SBtree::<i32>::from(vec![3, 6, 9]).cmp(&SBtree::<i32>::from(vec![9, 3, 6])),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            SBtree::<i32>::from(vec![10, 15, 20]).cmp(&SBtree::<i32>::from(vec![-5, 0, 5])),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            SBtree::<i32>::from(vec![10, 15, 20]).cmp(&SBtree::<i32>::from(vec![21, 25, 30])),
+            std::cmp::Ordering::Less
+        );
     }
 }

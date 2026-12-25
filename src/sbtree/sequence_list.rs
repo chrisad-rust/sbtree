@@ -36,6 +36,12 @@ impl<T: Ord> SequenceList<T> {
         }
         return result;
     }
+    pub(super) fn head_link(&self) -> &NodeLink<T> {
+        &self.head
+    }
+    pub(super) fn tail_link(&self) -> &NodeLink<T> {
+        &self.tail
+    }
     pub(super) fn find<CompareFn>(&self, cmp: CompareFn) -> SequenceBound<NodeLink<T>>
     where
         CompareFn: Fn(&T) -> std::cmp::Ordering,
@@ -57,10 +63,10 @@ impl<T: Ord> SequenceList<T> {
             SequenceBound::None => (self.head.clone(), self.tail.clone()),
             SequenceBound::Equal(link) => return SequenceBound::Equal(link),
             SequenceBound::Upper(link) | SequenceBound::UpperTail(link) => {
-                (self.head.clone(), link)
+                (link, self.tail.clone())
             }
             SequenceBound::Lower(link) | SequenceBound::LowerHead(link) => {
-                (link, self.tail.clone())
+                (self.head.clone(), link)
             }
         };
         loop {

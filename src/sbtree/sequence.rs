@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::{cmp::Ordering, fmt::Debug};
 
 pub enum SequenceBound<T> {
     None,
@@ -31,6 +31,15 @@ impl<T> SequenceBound<T> {
     }
     pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
+    }
+    pub fn to_cmp_value(&self) -> std::cmp::Ordering {
+        match self {
+            SequenceBound::Equal(_) => std::cmp::Ordering::Equal,
+            SequenceBound::None | SequenceBound::Upper(_) | SequenceBound::UpperTail(_) => {
+                std::cmp::Ordering::Less
+            }
+            SequenceBound::Lower(_) | SequenceBound::LowerHead(_) => std::cmp::Ordering::Greater,
+        }
     }
 }
 impl<T: Clone> Clone for SequenceBound<T> {
