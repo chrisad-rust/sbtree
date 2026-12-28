@@ -1,5 +1,5 @@
 use super::sequence::{Sequence, SequenceBound};
-use std::{fmt::Debug, mem::MaybeUninit};
+use std::{fmt::Debug, mem::MaybeUninit, ops::Div};
 
 const BLOCK_SIZE: usize = 6;
 
@@ -26,6 +26,23 @@ impl<T: Ord> SequenceBlock<T> {
                 .map(|item| unsafe { item.assume_init_ref() })
                 .collect()
         })
+    }
+
+    /// Moves the upper half of this block into a new block, leaving the lower half behind.
+    ///
+    /// Both halves stay sorted and non-full, which is what lets an insert targeting a full
+    /// block proceed: the value belongs in exactly one of the two halves.
+    pub fn split_off_upper(&mut self) -> Self {
+        let half_size = self.len.div(2usize);
+        let mut upper = Self::new();
+
+        for i in half_size..self.len {
+            std::mem::swap(&mut self.values[i], &mut upper.values[upper.len]);
+            upper.len += 1;
+        }
+        self.len = half_size;
+
+        return upper;
     }
 
     #[inline(always)]
@@ -230,16 +247,14 @@ impl<T: Ord> From<Vec<T>> for SequenceBlock<T> {
 }
 impl<T: Ord> IntoIterator for SequenceBlock<T> {
     type Item = T;
-    type IntoIter = std::iter::Map<
-        std::iter::Take<std::vec::IntoIter<MaybeUninit<T>>>,
-        fn(MaybeUninit<T>) -> T,
-    >;
+    type IntoIter = SequenceBlockIntoIter<T>;
 
     fn into_iter(mut self) -> Self::IntoIter {
-        std::mem::replace(&mut self.values, Box::new_uninit_slice(BLOCK_SIZE))
-            .into_iter()
-            .take(self.len)
-            .map(|item| unsafe { item.assume_init() })
+        SequenceBlockIntoIter {
+            values: std::mem::replace(&mut self.values, Box::new_uninit_slice(0)),
+            len: std::mem::replace(&mut self.len, 0),
+            index: 0,
+        }
     }
 }
 impl<T: Ord> FromIterator<T> for SequenceBlock<T> {
@@ -251,134 +266,259 @@ impl<T: Ord> FromIterator<T> for SequenceBlock<T> {
     }
 }
 
+pub struct SequenceBlockIntoIter<T> {
+    values: Box<[MaybeUninit<T>]>,
+    index: usize,
+    len: usize,
+}
+impl<T> Iterator for SequenceBlockIntoIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index < self.len {
+            let value = std::mem::replace(&mut self.values[self.index], MaybeUninit::uninit());
+            self.index += 1;
+            return Some(unsafe { value.assume_init() });
+        }
+        return None;
+    }
+}
+impl<T> Drop for SequenceBlockIntoIter<T> {
+    fn drop(&mut self) {
+        while self.next().is_some() {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
     use std::vec;
 
-    use super::*;
+    mod insert {
+        use super::*;
 
-    #[test]
-    fn test_full_insert() {
-        let mut block: SequenceBlock<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
+        #[test]
+        fn test_full_insert() {
+            let mut block: SequenceBlock<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
 
-        assert_eq!(block.len, BLOCK_SIZE);
-        assert!(!block.is_empty());
-        assert!(block.is_full());
-        assert_eq!(block.lower_bound().cloned(), Some(-100));
-        assert_eq!(block.upper_bound().cloned(), Some(100));
-        assert_eq!(block.insert(500), Some(500));
-        assert_eq!(
-            block.into_iter().collect::<Vec<i32>>(),
-            vec![-100, -50, 0, 3, 50, 100]
-        );
+            assert_eq!(block.len, BLOCK_SIZE);
+            assert!(!block.is_empty());
+            assert!(block.is_full());
+            assert_eq!(block.lower_bound().cloned(), Some(-100));
+            assert_eq!(block.upper_bound().cloned(), Some(100));
+            assert_eq!(block.insert(500), Some(500));
+            assert_eq!(
+                block.into_iter().collect::<Vec<i32>>(),
+                vec![-100, -50, 0, 3, 50, 100]
+            );
+        }
+
+        #[test]
+        fn test_dublicate_insert() {
+            let mut block: SequenceBlock<i32> = [3].into_iter().collect();
+
+            assert_eq!(block.len, 1);
+            assert!(!block.is_empty());
+            assert!(!block.is_full());
+            assert_eq!(block.lower_bound().cloned(), Some(3));
+            assert_eq!(block.upper_bound().cloned(), Some(3));
+            assert_eq!(block.insert(3), Some(3));
+            assert_eq!(block.into_iter().collect::<Vec<i32>>(), vec![3]);
+        }
     }
 
-    #[test]
-    fn test_dublicate_insert() {
-        let mut block: SequenceBlock<i32> = [3].into_iter().collect();
+    mod remove {
+        use super::*;
 
-        assert_eq!(block.len, 1);
-        assert!(!block.is_empty());
-        assert!(!block.is_full());
-        assert_eq!(block.lower_bound().cloned(), Some(3));
-        assert_eq!(block.upper_bound().cloned(), Some(3));
-        assert_eq!(block.insert(3), Some(3));
-        assert_eq!(block.into_iter().collect::<Vec<i32>>(), vec![3]);
+        #[test]
+        fn test_remove_mid() {
+            let mut block: SequenceBlock<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
+
+            assert_eq!(block.remove(&3), Some(3));
+            assert_eq!(block.len, BLOCK_SIZE - 1);
+            assert!(!block.is_full());
+            assert!(!block.is_empty());
+            assert_eq!(
+                block.into_iter().collect::<Vec<i32>>(),
+                vec![-100, -50, 0, 50, 100]
+            );
+        }
+
+        #[test]
+        fn test_pop_lower_bound() {
+            let mut block: SequenceBlock<i32> = [0, 50, -50].into_iter().collect();
+
+            assert_eq!(block.pop_lower_bound(), Some(-50));
+            assert_eq!(block.pop_lower_bound(), Some(0));
+            assert_eq!(block.pop_lower_bound(), Some(50));
+            assert!(block.is_empty());
+            assert!(!block.is_full());
+            assert_eq!(block.into_iter().collect::<Vec<i32>>(), vec![]);
+        }
+
+        #[test]
+        fn test_pop_upper_bound() {
+            let mut block: SequenceBlock<i32> = [0, 50, -50].into_iter().collect();
+
+            assert_eq!(block.pop_upper_bound(), Some(50));
+            assert_eq!(block.pop_upper_bound(), Some(0));
+            assert_eq!(block.pop_upper_bound(), Some(-50));
+            assert!(block.is_empty());
+            assert!(!block.is_full());
+            assert_eq!(block.into_iter().collect::<Vec<i32>>(), vec![]);
+        }
     }
 
-    #[test]
-    fn test_remove_mid() {
-        let mut block: SequenceBlock<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
+    mod lookup {
+        use super::*;
 
-        assert_eq!(block.remove(&3), Some(3));
-        assert_eq!(block.len, BLOCK_SIZE - 1);
-        assert!(!block.is_full());
-        assert!(!block.is_empty());
-        assert_eq!(
-            block.into_iter().collect::<Vec<i32>>(),
-            vec![-100, -50, 0, 50, 100]
-        );
+        #[test]
+        fn test_find_bound() {
+            let empty_block = SequenceBlock::<i32>::new();
+
+            assert_eq!(empty_block.find_bound(&0), SequenceBound::None);
+
+            let block: SequenceBlock<i32> = [0, 50, -50].into_iter().collect();
+
+            assert_eq!(block.find_bound(&0), SequenceBound::Equal(&0));
+            assert_eq!(block.find_bound(&-100), SequenceBound::LowerHead(&-50));
+            assert_eq!(block.find_bound(&100), SequenceBound::UpperTail(&50));
+            assert_eq!(block.find_bound(&-10), SequenceBound::Lower(&0));
+            assert_eq!(block.find_bound(&10), SequenceBound::Lower(&50));
+        }
+
+        #[test]
+        fn test_equals() {
+            assert_ne!(
+                SequenceBlock::<i32>::from(vec![1, 2, 3]),
+                SequenceBlock::<i32>::from(vec![1, 3]),
+            );
+            assert_eq!(
+                SequenceBlock::<i32>::from(vec![7, 6, 9]),
+                SequenceBlock::<i32>::from(vec![9, 7, 6]),
+            );
+            assert_eq!(
+                SequenceBlock::<i32>::from(vec![1, 2, 3]).cmp(&SequenceBlock::<i32>::from(vec![])),
+                std::cmp::Ordering::Greater
+            );
+            assert_eq!(
+                SequenceBlock::<i32>::from(vec![1, 3])
+                    .cmp(&SequenceBlock::<i32>::from(vec![1, 2, 3])),
+                std::cmp::Ordering::Equal
+            );
+            assert_eq!(
+                SequenceBlock::<i32>::from(vec![5, 15])
+                    .cmp(&SequenceBlock::<i32>::from(vec![0, 10])),
+                std::cmp::Ordering::Greater
+            );
+            assert_eq!(
+                SequenceBlock::<i32>::from(vec![5, 15])
+                    .cmp(&SequenceBlock::<i32>::from(vec![10, 20])),
+                std::cmp::Ordering::Less
+            );
+            assert_eq!(
+                SequenceBlock::<i32>::from(vec![3, 6, 9])
+                    .cmp(&SequenceBlock::<i32>::from(vec![9, 3, 6])),
+                std::cmp::Ordering::Equal
+            );
+            assert_eq!(
+                SequenceBlock::<i32>::from(vec![10, 15, 20])
+                    .cmp(&SequenceBlock::<i32>::from(vec![-5, 0, 5])),
+                std::cmp::Ordering::Greater
+            );
+            assert_eq!(
+                SequenceBlock::<i32>::from(vec![10, 15, 20])
+                    .cmp(&SequenceBlock::<i32>::from(vec![21, 25, 30])),
+                std::cmp::Ordering::Less
+            );
+        }
     }
 
-    #[test]
-    fn test_pop_lower_bound() {
-        let mut block: SequenceBlock<i32> = [0, 50, -50].into_iter().collect();
+    mod split {
+        use super::*;
 
-        assert_eq!(block.pop_lower_bound(), Some(-50));
-        assert_eq!(block.pop_lower_bound(), Some(0));
-        assert_eq!(block.pop_lower_bound(), Some(50));
-        assert!(block.is_empty());
-        assert!(!block.is_full());
-        assert_eq!(block.into_iter().collect::<Vec<i32>>(), vec![]);
+        #[test]
+        fn test_split_off_upper_divides_a_full_block() {
+            let mut lower = SequenceBlock::from(vec![14, 20, 25, 28, 29, 30]);
+            let upper = lower.split_off_upper();
+
+            assert_eq!(lower.to_vec(), vec![&14, &20, &25]);
+            assert_eq!(upper.to_vec(), vec![&28, &29, &30]);
+            assert!(!lower.is_full());
+            assert!(!upper.is_full());
+        }
+
+        #[test]
+        fn test_split_off_upper_keeps_the_extra_element_low_when_odd() {
+            let mut lower = SequenceBlock::from(vec![1, 2, 3, 4, 5]);
+            let upper = lower.split_off_upper();
+
+            assert_eq!(lower.to_vec(), vec![&1, &2]);
+            assert_eq!(upper.to_vec(), vec![&3, &4, &5]);
+        }
+
+        #[test]
+        fn test_split_off_upper_moves_values_without_dropping_them() {
+            let mut lower = SequenceBlock::from(vec![
+                String::from("a"),
+                String::from("b"),
+                String::from("c"),
+                String::from("d"),
+            ]);
+            let upper = lower.split_off_upper();
+
+            assert_eq!(lower.to_vec(), vec!["a", "b"]);
+            assert_eq!(upper.to_vec(), vec!["c", "d"]);
+        }
     }
 
-    #[test]
-    fn test_pop_upper_bound() {
-        let mut block: SequenceBlock<i32> = [0, 50, -50].into_iter().collect();
+    mod drop {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-        assert_eq!(block.pop_upper_bound(), Some(50));
-        assert_eq!(block.pop_upper_bound(), Some(0));
-        assert_eq!(block.pop_upper_bound(), Some(-50));
-        assert!(block.is_empty());
-        assert!(!block.is_full());
-        assert_eq!(block.into_iter().collect::<Vec<i32>>(), vec![]);
-    }
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
 
-    #[test]
-    fn test_find_bound() {
-        let empty_block = SequenceBlock::<i32>::new();
+        #[derive(PartialEq, Eq, PartialOrd, Ord, Debug)]
+        struct Tracked(i32);
 
-        assert_eq!(empty_block.find_bound(&0), SequenceBound::None);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, AtomicOrdering::SeqCst);
+            }
+        }
 
-        let block: SequenceBlock<i32> = [0, 50, -50].into_iter().collect();
+        #[test]
+        fn test_into_iter_drops_each_value_exactly_once() {
+            DROPS.store(0, AtomicOrdering::SeqCst);
 
-        assert_eq!(block.find_bound(&0), SequenceBound::Equal(&0));
-        assert_eq!(block.find_bound(&-100), SequenceBound::LowerHead(&-50));
-        assert_eq!(block.find_bound(&100), SequenceBound::UpperTail(&50));
-        assert_eq!(block.find_bound(&-10), SequenceBound::Lower(&0));
-        assert_eq!(block.find_bound(&10), SequenceBound::Lower(&50));
-    }
+            let collected: Vec<Tracked> =
+                SequenceBlock::from(vec![Tracked(1), Tracked(2), Tracked(3)])
+                    .into_iter()
+                    .collect();
 
-    #[test]
-    fn test_equals() {
-        assert_ne!(
-            SequenceBlock::<i32>::from(vec![1, 2, 3]),
-            SequenceBlock::<i32>::from(vec![1, 3]),
-        );
-        assert_eq!(
-            SequenceBlock::<i32>::from(vec![7, 6, 9]),
-            SequenceBlock::<i32>::from(vec![9, 7, 6]),
-        );
-        assert_eq!(
-            SequenceBlock::<i32>::from(vec![1, 2, 3]).cmp(&SequenceBlock::<i32>::from(vec![])),
-            std::cmp::Ordering::Greater
-        );
-        assert_eq!(
-            SequenceBlock::<i32>::from(vec![1, 3]).cmp(&SequenceBlock::<i32>::from(vec![1, 2, 3])),
-            std::cmp::Ordering::Equal
-        );
-        assert_eq!(
-            SequenceBlock::<i32>::from(vec![5, 15]).cmp(&SequenceBlock::<i32>::from(vec![0, 10])),
-            std::cmp::Ordering::Greater
-        );
-        assert_eq!(
-            SequenceBlock::<i32>::from(vec![5, 15]).cmp(&SequenceBlock::<i32>::from(vec![10, 20])),
-            std::cmp::Ordering::Less
-        );
-        assert_eq!(
-            SequenceBlock::<i32>::from(vec![3, 6, 9])
-                .cmp(&SequenceBlock::<i32>::from(vec![9, 3, 6])),
-            std::cmp::Ordering::Equal
-        );
-        assert_eq!(
-            SequenceBlock::<i32>::from(vec![10, 15, 20])
-                .cmp(&SequenceBlock::<i32>::from(vec![-5, 0, 5])),
-            std::cmp::Ordering::Greater
-        );
-        assert_eq!(
-            SequenceBlock::<i32>::from(vec![10, 15, 20])
-                .cmp(&SequenceBlock::<i32>::from(vec![21, 25, 30])),
-            std::cmp::Ordering::Less
-        );
+            assert_eq!(collected.len(), 3);
+            assert_eq!(
+                DROPS.load(AtomicOrdering::SeqCst),
+                0,
+                "values were dropped while still owned by the iterator"
+            );
+
+            drop(collected);
+            assert_eq!(DROPS.load(AtomicOrdering::SeqCst), 3);
+        }
+
+        #[test]
+        fn test_into_iter_drops_the_rest_when_stopped_early() {
+            // Every value holds a clone of `alive`, so its count shows how many values still exist.
+            let alive = std::rc::Rc::new(());
+            let values: Vec<_> = (0..5).map(|i| (i, alive.clone())).collect();
+            let mut iter = SequenceBlock::from(values).into_iter();
+
+            assert_eq!(iter.next().map(|item| item.0), Some(0));
+            assert_eq!(std::rc::Rc::strong_count(&alive), 5);
+
+            drop(iter);
+            assert_eq!(std::rc::Rc::strong_count(&alive), 1);
+        }
     }
 }

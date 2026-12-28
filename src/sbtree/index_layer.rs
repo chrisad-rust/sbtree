@@ -1,6 +1,6 @@
 use std::{
     fmt::Debug,
-    ops::{Div, Shl},
+    ops::{Add, AddAssign, Div, Shl, Sub, SubAssign},
 };
 
 use super::{
@@ -9,8 +9,9 @@ use super::{
     sequence_block::SequenceBlock,
 };
 
-const SPACE_THRESHOLD: usize = 3;
-const ENTRY_THRESHOLD: usize = SPACE_THRESHOLD + SPACE_THRESHOLD + 1;
+const SIDE_SPACE_THRESHOLD: usize = 3;
+const FULL_SPACE_THRESHOLD: usize = SIDE_SPACE_THRESHOLD + SIDE_SPACE_THRESHOLD;
+const ENTRY_THRESHOLD: usize = FULL_SPACE_THRESHOLD + 1;
 
 type LinkType<T> = NodeLink<SequenceBlock<T>>;
 
@@ -52,56 +53,285 @@ impl<T: Ord> SequenceChangeAction<T> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Clone, Default)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+enum Side<T> {
+    Left(T),
+    Right(T),
+}
+impl<T> Side<T> {
+    #[inline(always)]
+    fn value(&self) -> &T {
+        match self {
+            Side::Left(value) | Side::Right(value) => value,
+        }
+    }
+    #[inline(always)]
+    fn value_mut(&mut self) -> &mut T {
+        match self {
+            Side::Left(value) | Side::Right(value) => value,
+        }
+    }
+    #[inline(always)]
+    fn take(self) -> T {
+        match self {
+            Side::Left(value) | Side::Right(value) => value,
+        }
+    }
+    #[inline(always)]
+    fn invert(self) -> Self {
+        match self {
+            Self::Left(value) => Self::Right(value),
+            Self::Right(value) => Self::Left(value),
+        }
+    }
+    #[inline(always)]
+    fn map<MapFn, Output>(&self, action: MapFn) -> Side<Output>
+    where
+        MapFn: FnOnce(&T) -> Output,
+    {
+        match self {
+            Self::Left(value) => Side::<Output>::Left(action(value)),
+            Self::Right(value) => Side::<Output>::Right(action(value)),
+        }
+    }
+    #[inline(always)]
+    fn left_or_else<MapFn, ElseFn, Output>(&self, map: MapFn, or: ElseFn) -> Side<Output>
+    where
+        MapFn: FnOnce(&T) -> Output,
+        ElseFn: FnOnce() -> Output,
+    {
+        Side::<Output>::Left(match self {
+            Self::Left(value) => map(value),
+            Self::Right(_) => or(),
+        })
+    }
+    #[inline(always)]
+    fn right_or_else<MapFn, ElseFn, Output>(&self, map: MapFn, or: ElseFn) -> Side<Output>
+    where
+        MapFn: FnOnce(&T) -> Output,
+        ElseFn: FnOnce() -> Output,
+    {
+        Side::<Output>::Right(match self {
+            Self::Right(value) => map(value),
+            Self::Left(_) => or(),
+        })
+    }
+}
+impl Side<usize> {
+    #[inline(always)]
+    fn to_isize(&self) -> Side<isize> {
+        self.map(|v| *v as isize)
+    }
+}
+impl Side<isize> {
+    #[inline(always)]
+    fn to_usize(&self) -> Side<usize> {
+        self.map(|v| *v as usize)
+    }
+}
+impl<T: Add<T, Output = T> + Copy> Add<T> for Side<T> {
+    type Output = Self;
+
+    fn add(self, rhs: T) -> Self::Output {
+        self.map(|value| value.add(rhs))
+    }
+}
+impl<T: AddAssign> AddAssign<T> for Side<T> {
+    fn add_assign(&mut self, rhs: T) {
+        self.value_mut().add_assign(rhs);
+    }
+}
+impl<T: Sub<T, Output = T> + Copy> Sub<T> for Side<T> {
+    type Output = Self;
+
+    fn sub(self, rhs: T) -> Self::Output {
+        self.map(|value| value.sub(rhs))
+    }
+}
+impl<T: SubAssign> SubAssign<T> for Side<T> {
+    fn sub_assign(&mut self, rhs: T) {
+        self.value_mut().sub_assign(rhs);
+    }
+}
+impl<T: Div<T, Output = T> + Copy> Div<T> for Side<T> {
+    type Output = Self;
+
+    fn div(self, rhs: T) -> Self::Output {
+        self.map(|value| value.div(rhs))
+    }
+}
+impl<T: PartialEq> PartialEq<T> for Side<T> {
+    fn eq(&self, other: &T) -> bool {
+        self.value().eq(other)
+    }
+}
+impl<T: PartialOrd> PartialOrd<T> for Side<T> {
+    fn partial_cmp(&self, other: &T) -> Option<std::cmp::Ordering> {
+        self.value().partial_cmp(other)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone)]
 struct Balance<T> {
-    left: T,
-    right: T,
+    offset: Side<T>,
+    rest: T,
+}
+impl<T> Balance<T> {
+    #[inline(always)]
+    fn new(offset: Side<T>, rest: T) -> Self {
+        Self { offset, rest }
+    }
+    #[inline(always)]
+    fn left_and_right<LeftFn, RightFn>(&mut self, mut left: LeftFn, mut right: RightFn)
+    where
+        LeftFn: FnMut(&mut T),
+        RightFn: FnMut(&mut T),
+    {
+        match &mut self.offset {
+            Side::Left(value) => {
+                left(value);
+                right(&mut self.rest);
+            }
+            Side::Right(value) => {
+                right(value);
+                left(&mut self.rest);
+            }
+        }
+    }
+    #[inline(always)]
+    fn left_or_rest<ActionFn, Output>(&mut self, mut action: ActionFn) -> Output
+    where
+        ActionFn: FnMut(&mut T) -> Output,
+    {
+        match &mut self.offset {
+            Side::Left(value) => action(value),
+            Side::Right(_) => action(&mut self.rest),
+        }
+    }
+    #[inline(always)]
+    fn right_or_rest<ActionFn, Output>(&mut self, mut action: ActionFn) -> Output
+    where
+        ActionFn: FnMut(&mut T) -> Output,
+    {
+        match &mut self.offset {
+            Side::Right(value) => action(value),
+            Side::Left(_) => action(&mut self.rest),
+        }
+    }
 }
 impl<T: Copy> Balance<T> {
-    fn new(value: T) -> Self {
+    #[inline(always)]
+    fn balanced(offset: Side<T>) -> Self {
         Self {
-            left: value,
-            right: value,
+            offset,
+            rest: *offset.value(),
         }
+    }
+    #[inline(always)]
+    fn to_left(&self) -> Side<T> {
+        self.offset
+            .left_or_else(|value| value.clone(), || self.rest.clone())
+    }
+    #[inline(always)]
+    fn to_right(&self) -> Side<T> {
+        self.offset
+            .right_or_else(|value| value.clone(), || self.rest.clone())
+    }
+}
+impl<T: Add<T, Output = T> + Copy> Balance<T> {
+    fn sum(&self) -> T {
+        self.offset.value().add(self.rest)
     }
 }
 impl<T: Default> Balance<T> {
-    fn new_right(value: T) -> Self {
+    fn with_offset(offset: Side<T>) -> Self {
         Self {
-            left: T::default(),
-            right: value,
-        }
-    }
-    fn new_left(value: T) -> Self {
-        Self {
-            left: value,
-            right: T::default(),
+            offset,
+            rest: T::default(),
         }
     }
 }
 impl Balance<usize> {
     #[inline(always)]
-    fn half_with_rest(value: usize, align_left: bool) -> Self {
-        if value == 0 {
+    fn half_with_rest(full_size: Side<usize>) -> Self {
+        if full_size <= 0 {
             return Self::default();
         }
-        let half = value.div(2usize);
+        let half = full_size.value().div(2usize);
+        let rest = full_size.sub(half);
 
-        if align_left {
-            Self {
-                left: half,
-                right: value - half,
-            }
-        } else {
-            Self {
-                left: value - half,
-                right: half,
-            }
+        Self {
+            offset: rest,
+            rest: half,
         }
     }
     #[inline(always)]
     fn inbalance(&self) -> usize {
-        self.left.abs_diff(self.right)
+        self.offset.value().abs_diff(self.rest)
+    }
+    #[inline(always)]
+    fn to_isize(&self) -> Balance<isize> {
+        Balance {
+            offset: self.offset.to_isize(),
+            rest: self.rest as isize,
+        }
+    }
+}
+impl Balance<isize> {
+    #[inline(always)]
+    fn inbalance(&self) -> usize {
+        self.offset.value().abs_diff(self.rest)
+    }
+    #[inline(always)]
+    fn to_usize(&self) -> Balance<usize> {
+        Balance {
+            offset: self.offset.to_usize(),
+            rest: self.rest as usize,
+        }
+    }
+}
+impl<T: AddAssign + SubAssign + Copy> Balance<T> {
+    #[inline(always)]
+    fn step_by(&mut self, offset: Side<T>) {
+        self.left_and_right(
+            |lhs| match offset {
+                Side::Left(v) => lhs.sub_assign(v),
+                Side::Right(v) => lhs.add_assign(v),
+            },
+            |rhs| match offset {
+                Side::Left(v) => rhs.add_assign(v),
+                Side::Right(v) => rhs.sub_assign(v),
+            },
+        );
+    }
+}
+impl<T: AddAssign + Copy> AddAssign for Balance<T> {
+    fn add_assign(&mut self, rhs: Self) {
+        self.left_and_right(
+            |left| left.add_assign(rhs.to_left().take()),
+            |right| right.add_assign(rhs.to_right().take()),
+        );
+    }
+}
+impl<T: SubAssign + Copy> SubAssign for Balance<T> {
+    fn sub_assign(&mut self, rhs: Self) {
+        self.left_and_right(
+            |left| left.sub_assign(rhs.to_left().take()),
+            |right| right.sub_assign(rhs.to_right().take()),
+        );
+    }
+}
+impl<T: Default> Default for Balance<T> {
+    fn default() -> Self {
+        Self {
+            offset: Side::Left(T::default()),
+            rest: T::default(),
+        }
+    }
+}
+impl<T: PartialEq> PartialEq<T> for Balance<T> {
+    fn eq(&self, other: &T) -> bool {
+        self.offset.eq(other) && self.rest.eq(other)
     }
 }
 
@@ -111,44 +341,25 @@ struct IndexLayerEntry<T: Ord> {
     space: Balance<usize>,
 }
 impl<T: Ord> IndexLayerEntry<T> {
-    fn without_shift(link: LinkType<T>, len: usize, align_left: bool) -> Option<Self> {
-        if link.is_empty() && len <= 0 {
+    fn move_center(link: LinkType<T>, full_size: Side<usize>) -> Option<Self> {
+        if link.is_empty() && full_size <= 0 {
             return None;
         }
-        let len_without_me = len - 1;
-        let space = Balance::half_with_rest(len_without_me, align_left);
+        let len_without_me = full_size.sub(1);
+        let space = Balance::half_with_rest(len_without_me.invert());
 
-        if space.left < SPACE_THRESHOLD || space.right < SPACE_THRESHOLD {
+        if space.offset < SIDE_SPACE_THRESHOLD || space.rest < SIDE_SPACE_THRESHOLD {
             return None;
         }
-        Some(Self { link, space })
-    }
-    fn left_shift(link: LinkType<T>, len: usize) -> Option<Self> {
-        let Some(mut entry) = Self::without_shift(link, len, true) else {
+        let mut new_entry = Self { link, space };
+
+        if !new_entry.move_link_by(None, new_entry.space.offset.invert()) {
             return None;
-        };
-        for _ in 0..entry.space.right {
-            let Some(prev_link) = entry.link.get_prev() else {
-                return None;
-            };
-            entry.link = prev_link;
         }
-        return Some(entry);
-    }
-    fn right_shift(link: LinkType<T>, len: usize) -> Option<Self> {
-        let Some(mut entry) = Self::without_shift(link, len, false) else {
-            return None;
-        };
-        for _ in 0..entry.space.left {
-            let Some(next_link) = entry.link.get_next() else {
-                return None;
-            };
-            entry.link = next_link;
-        }
-        return Some(entry);
+        Some(new_entry)
     }
     fn len(&self) -> usize {
-        self.space.right + self.space.left + 1
+        self.space.sum() + 1
     }
     fn get_bound(&self, value: &T) -> SequenceBound<LinkType<T>> {
         let Some(node) = self.link.as_ref() else {
@@ -166,184 +377,151 @@ impl<T: Ord> IndexLayerEntry<T> {
         }
     }
     fn get_childs(&self) -> Option<(IndexLayerEntry<T>, IndexLayerEntry<T>)> {
-        let Some(left_child) = IndexLayerEntry::left_shift(self.link.clone(), self.space.left)
-        else {
-            return None;
-        };
-        let Some(right_child) = IndexLayerEntry::right_shift(self.link.clone(), self.space.right)
-        else {
-            return None;
-        };
+        // The cursor block belongs to neither child, so each side starts at its neighbour.
+        let left_child = IndexLayerEntry::move_center(self.link.get_prev()?, self.space.to_left())?;
+        let right_child =
+            IndexLayerEntry::move_center(self.link.get_next()?, self.space.to_right())?;
+
         Some((left_child, right_child))
     }
-    fn move_link(&mut self, ignore_link: Option<&LinkType<T>>, left_side: bool) -> bool {
-        let link_opt = match left_side {
-            true => self.link.get_prev(),
-            false => self.link.get_next(),
-        };
-        let Some(mut link) = link_opt else {
-            return false;
-        };
-        if ignore_link.is_some_and(|item| link.eq(item)) {
-            let next_link_opt = match left_side {
-                true => link.get_prev(),
-                false => link.get_next(),
+    fn move_link_by(&mut self, ignore_link: Option<&LinkType<T>>, offset: Side<usize>) -> bool {
+        let offset_len = offset.take();
+
+        for _ in 0..offset_len {
+            let link_opt = match offset {
+                Side::Left(_) => self.link.get_prev(),
+                Side::Right(_) => self.link.get_next(),
             };
-            let Some(next_link) = next_link_opt else {
+            let Some(mut link) = link_opt else {
                 return false;
             };
-            link = next_link;
+            if ignore_link.is_some_and(|item| link.eq(item)) {
+                let next_link_opt = match offset {
+                    Side::Left(_) => link.get_prev(),
+                    Side::Right(_) => link.get_next(),
+                };
+                let Some(next_link) = next_link_opt else {
+                    return false;
+                };
+                link = next_link;
+            }
+            self.link = link;
         }
-        self.link = link;
         return true;
     }
-    fn apply_change(&mut self, change_action: &SequenceChangeAction<T>) -> Option<Balance<bool>> {
+    // Applies only the change of adding or removing an entry in the store.
+    fn apply_change(&mut self, change_action: &SequenceChangeAction<T>) -> Option<Side<bool>> {
         match change_action {
             SequenceChangeAction::Added(added_link) => {
                 match (self.link.as_ref(), added_link.as_ref()) {
                     (Some(node), Some(added_node)) => match node.value.cmp(&added_node.value) {
                         std::cmp::Ordering::Less => {
-                            self.space.right += 1;
-                            Some(Balance::new_right(true))
+                            self.space.right_or_rest(|value| value.add_assign(1));
+                            Some(Side::Right(true))
                         }
                         std::cmp::Ordering::Equal => return None,
                         std::cmp::Ordering::Greater => {
-                            self.space.left += 1;
-                            Some(Balance::new_left(true))
+                            self.space.left_or_rest(|value| value.add_assign(1));
+                            Some(Side::Left(true))
                         }
                     },
                     (_, _) => None,
                 }
             }
             SequenceChangeAction::Removed(removed_link) => {
-                let (fix_balance, left_side, or_result) =
-                    match (self.link.as_ref(), removed_link.as_ref()) {
-                        (Some(node), Some(removed_node)) => {
-                            match node.value.cmp(&removed_node.value) {
-                                std::cmp::Ordering::Less => {
-                                    self.space.right -= 1;
-                                    (
-                                        self.space.right < SPACE_THRESHOLD,
-                                        true,
-                                        Balance::new_right(true),
-                                    )
+                match (self.link.as_ref(), removed_link.as_ref()) {
+                    (Some(node), Some(removed_node)) => match node.value.cmp(&removed_node.value) {
+                        std::cmp::Ordering::Less => {
+                            self.space.right_or_rest(|value| value.sub_assign(1));
+                            Some(Side::Right(true))
+                        }
+                        std::cmp::Ordering::Equal => {
+                            let mut shift = self.space.offset.map(|_| 1);
+
+                            if self.space.offset < self.space.rest {
+                                shift = shift.invert();
+                            }
+                            if !self.move_link_by(change_action.to_ignore_link(), shift) {
+                                return None;
+                            };
+                            match shift {
+                                Side::Left(v) => {
+                                    self.space.left_or_rest(|value| value.sub_assign(v))
                                 }
-                                std::cmp::Ordering::Equal => {
-                                    if !self.move_link(change_action.to_ignore_link(), true) {
-                                        return None;
-                                    };
-                                    self.space.left -= 1;
-                                    (
-                                        self.space.left < SPACE_THRESHOLD,
-                                        false,
-                                        Balance::new_left(true),
-                                    )
-                                }
-                                std::cmp::Ordering::Greater => {
-                                    self.space.left -= 1;
-                                    (
-                                        self.space.left < SPACE_THRESHOLD,
-                                        false,
-                                        Balance::new_left(true),
-                                    )
+                                Side::Right(v) => {
+                                    self.space.right_or_rest(|value| value.sub_assign(v))
                                 }
                             }
+                            Some(shift.map(|_| true))
                         }
-                        (_, _) => return None,
-                    };
-                if fix_balance {
-                    if self.len() < ENTRY_THRESHOLD {
-                        return None;
-                    }
-                    if !self.move_link(change_action.to_ignore_link(), left_side) {
-                        return None;
-                    }
-                    self.space.left -= 1;
-                    self.space.right += 1;
-                    return Some(Balance::new(true));
+                        std::cmp::Ordering::Greater => {
+                            self.space.left_or_rest(|value| value.sub_assign(1));
+                            Some(Side::Left(true))
+                        }
+                    },
+                    (_, _) => return None,
                 }
-                return Some(or_result);
             }
         }
     }
-    fn apply_new_space(
+    // Increase or descrease the space when upper structure is moving.
+    fn apply_tree_change(
         &mut self,
-        new_space: usize,
-        left_side: bool,
+        change: Balance<isize>,
         ignore_link: Option<&LinkType<T>>,
-    ) -> Option<Balance<bool>> {
-        if new_space < ENTRY_THRESHOLD {
+    ) -> Option<Balance<isize>> {
+        let mut moved = Balance::with_offset(self.space.offset.map(|_| 0isize));
+        let mut new_balance = self.space.to_isize();
+        new_balance += change;
+
+        if new_balance.sum() < FULL_SPACE_THRESHOLD as isize {
             return None;
         }
-        if left_side {
-            let new_right_space = new_space - self.space.left - 1;
+        if new_balance.offset < 0 || new_balance.rest < 0 {
+            let mut offset = new_balance
+                .offset
+                .map(|_| new_balance.inbalance().next_multiple_of(2usize) / 2usize);
 
-            if new_right_space >= SPACE_THRESHOLD {
-                self.space.right = new_right_space;
-                return Some(Balance::new_right(true));
+            if new_balance.offset < new_balance.rest {
+                offset = offset.invert();
             }
-            let new_space = Balance::half_with_rest(new_space - 1, left_side);
 
-            if new_space.left < SPACE_THRESHOLD || new_space.right < SPACE_THRESHOLD {
+            if !self.move_link_by(ignore_link, offset) {
                 return None;
             }
-            let shift = self.space.left.abs_diff(new_space.left);
-
-            for _ in 0..shift {
-                if !self.move_link(ignore_link, left_side) {
-                    return None;
-                }
-            }
-            self.space = new_space;
-            return Some(Balance::new(true));
-        } else {
-            let new_left_space = new_space - self.space.right - 1;
-
-            if new_left_space >= SPACE_THRESHOLD {
-                self.space.left = new_left_space;
-                return Some(Balance::new_left(true));
-            }
-            let new_space = Balance::half_with_rest(new_space - 1, left_side);
-
-            if new_space.left < SPACE_THRESHOLD || new_space.right < SPACE_THRESHOLD {
-                return None;
-            }
-            let shift = self.space.right.abs_diff(new_space.right);
-
-            for _ in 0..shift {
-                if !self.move_link(ignore_link, left_side) {
-                    return None;
-                }
-            }
-            self.space = new_space;
-            return Some(Balance::new(true));
+            new_balance.step_by(offset.to_isize());
+            moved.step_by(offset.to_isize());
         }
+        self.space = new_balance.to_usize();
+        return Some(moved);
     }
-    fn rebalance(&mut self, ignore_link: Option<&LinkType<T>>) -> Option<bool> {
-        let mut moved = false;
+    // Rebalanced and fixed min threshold by moving the cursor.
+    fn rebalance(&mut self, ignore_link: Option<&LinkType<T>>) -> Option<Balance<isize>> {
+        if self.len() < ENTRY_THRESHOLD {
+            return None;
+        }
+        let inbalance = self.space.inbalance();
+        let mut moved = Balance::with_offset(self.space.offset.map(|_| 0isize));
+        let mut shift = 0;
 
-        if self.space.inbalance() > SPACE_THRESHOLD {
-            while self.space.inbalance() > 1 {
-                match self.space.left.cmp(&self.space.right) {
-                    std::cmp::Ordering::Less => {
-                        if !self.move_link(ignore_link, false) {
-                            return None;
-                        }
-                        self.space.left += 1;
-                        self.space.right -= 1;
-                        moved = true;
-                    }
-                    std::cmp::Ordering::Equal => break,
-                    std::cmp::Ordering::Greater => {
-                        if !self.move_link(ignore_link, true) {
-                            return None;
-                        }
-                        self.space.left -= 1;
-                        self.space.right += 1;
-                        moved = true;
-                    }
-                };
+        if inbalance > SIDE_SPACE_THRESHOLD
+            || self.space.offset < SIDE_SPACE_THRESHOLD
+            || self.space.rest < SIDE_SPACE_THRESHOLD
+        {
+            shift = inbalance.next_multiple_of(2usize);
+        }
+        if shift > 0 {
+            let mut offset = self.space.offset.map(|_| shift / 2);
+
+            if self.space.offset < self.space.rest {
+                offset = offset.invert();
             }
+
+            if !self.move_link_by(ignore_link, offset) {
+                return None;
+            }
+            self.space.step_by(offset);
+            moved.step_by(offset.to_isize());
         }
         return Some(moved);
     }
@@ -352,9 +530,36 @@ impl<T: Ord> IndexLayerEntry<T> {
 #[derive(Debug)]
 struct RebalanceEntry {
     index: usize,
-    space: Balance<usize>,
-    apply_change: Balance<bool>,
-    apply_new_space: Balance<bool>,
+    apply_change: Side<bool>,
+    apply_left_tree_change: Balance<isize>,
+    apply_right_tree_change: Balance<isize>,
+}
+impl RebalanceEntry {
+    #[must_use]
+    #[inline(always)]
+    fn from_data(
+        index: usize,
+        apply_change: Side<bool>,
+        tree_change: Balance<isize>,
+        prev_tree_change: Balance<isize>,
+    ) -> Option<Self> {
+        if apply_change.take() || tree_change != 0 || prev_tree_change != 0 {
+            Some(RebalanceEntry {
+                index: index,
+                apply_change: apply_change,
+                apply_left_tree_change: Balance::new(
+                    prev_tree_change.to_left(),
+                    tree_change.to_left().take(),
+                ),
+                apply_right_tree_change: Balance::new(
+                    prev_tree_change.to_right(),
+                    tree_change.to_right().take(),
+                ),
+            })
+        } else {
+            None
+        }
+    }
 }
 
 type RebalanceVec = Vec<RebalanceEntry>;
@@ -369,7 +574,7 @@ impl<T: Ord> IndexLayer<T> {
     fn first_layer(root: &IndexLayerEntry<T>, len: usize) -> Option<Self> {
         let total_space_len = len - 2;
 
-        if total_space_len < (4 * SPACE_THRESHOLD) {
+        if total_space_len < (4 * SIDE_SPACE_THRESHOLD) {
             return None;
         }
         let mut index = Self {
@@ -413,7 +618,7 @@ impl<T: Ord> IndexLayer<T> {
     fn balance_by_previous_layer(&mut self, prev_layer: &IndexLayer<T>, len: usize) -> bool {
         let total_space_len = len - self.indices.len();
 
-        if total_space_len < (self.spaces() * SPACE_THRESHOLD) {
+        if total_space_len < (self.spaces() * SIDE_SPACE_THRESHOLD) {
             return false;
         }
         self.indices.clear();
@@ -441,85 +646,44 @@ impl<T: Ord> IndexLayer<T> {
             let Some(childs) = self.indices.get_mut(left_child_index..=right_child_index) else {
                 return None;
             };
-            let left_apply_change = match prev_entry.apply_change.left {
-                true => {
-                    let Some(apply_change) = childs[0].apply_change(change_action) else {
-                        return None;
-                    };
-                    apply_change
-                }
-                false => Balance::default(),
-            };
-            let right_apply_change = match prev_entry.apply_change.right {
-                true => {
-                    let Some(apply_change) = childs[1].apply_change(change_action) else {
-                        return None;
-                    };
-                    apply_change
-                }
-                false => Balance::default(),
+            let (left_apply_change, right_apply_change) = match prev_entry.apply_change {
+                Side::Left(true) => (childs[0].apply_change(change_action)?, Side::Left(false)),
+                Side::Right(true) => (Side::Right(false), childs[1].apply_change(change_action)?),
+                _ => (Side::Left(false), Side::Right(false)),
             };
             let ignore_link = change_action.to_ignore_link();
-            let mut left_new_space = match prev_entry.apply_new_space.left {
-                true => {
-                    let Some(new_space) =
-                        childs[0].apply_new_space(prev_entry.space.left, true, ignore_link.clone())
-                    else {
-                        return None;
-                    };
-                    new_space
-                }
+            let mut left_tree_change = match prev_entry.apply_left_tree_change != 0 {
+                true => childs[0].apply_tree_change(
+                    prev_entry.apply_left_tree_change.clone(),
+                    ignore_link.clone(),
+                )?,
                 false => Balance::default(),
             };
-            let mut right_new_space = match prev_entry.apply_new_space.right {
-                true => {
-                    let Some(new_space) = childs[1].apply_new_space(
-                        prev_entry.space.right,
-                        false,
-                        ignore_link.clone(),
-                    ) else {
-                        return None;
-                    };
-                    new_space
-                }
+            let mut right_tree_change = match prev_entry.apply_right_tree_change != 0 {
+                true => childs[1].apply_tree_change(
+                    prev_entry.apply_right_tree_change.clone(),
+                    ignore_link.clone(),
+                )?,
                 false => Balance::default(),
             };
-            let Some(left_rebalance) = childs[0].rebalance(ignore_link.clone()) else {
-                return None;
-            };
-            let Some(right_rebalance) = childs[1].rebalance(ignore_link) else {
-                return None;
-            };
-            if left_rebalance {
-                left_new_space = Balance::new(true);
-            }
-            if right_rebalance {
-                right_new_space = Balance::new(true);
-            }
+            left_tree_change += childs[0].rebalance(ignore_link.clone())?;
+            right_tree_change += childs[1].rebalance(ignore_link)?;
 
-            if left_apply_change.left
-                || left_apply_change.right
-                || left_new_space.left
-                || left_new_space.right
-            {
-                my_result.push(RebalanceEntry {
-                    index: left_child_index,
-                    space: childs[0].space.clone(),
-                    apply_change: left_apply_change,
-                    apply_new_space: left_new_space,
-                });
+            if let Some(left_entry) = RebalanceEntry::from_data(
+                left_child_index,
+                left_apply_change,
+                left_tree_change,
+                prev_entry.apply_left_tree_change,
+            ) {
+                my_result.push(left_entry);
             }
-            if right_apply_change.left
-                || right_apply_change.right
-                || right_new_space.left
-                || right_new_space.right
-            {
-                my_result.push(RebalanceEntry {
-                    index: right_child_index,
-                    space: childs[1].space.clone(),
-                    apply_change: right_apply_change,
-                    apply_new_space: right_new_space,
-                });
+            if let Some(right_entry) = RebalanceEntry::from_data(
+                right_child_index,
+                right_apply_change,
+                right_tree_change,
+                prev_entry.apply_right_tree_change,
+            ) {
+                my_result.push(right_entry);
             }
         }
         return Some(my_result);
@@ -542,7 +706,7 @@ impl<T: Ord> LayeredIndex<T> {
         if head.is_empty() || len <= 0 {
             return Self::new();
         }
-        let Some(root) = IndexLayerEntry::right_shift(head.clone(), len) else {
+        let Some(root) = IndexLayerEntry::move_center(head.clone(), Side::Right(len)) else {
             return Self::new();
         };
         let layer_count = len.div(ENTRY_THRESHOLD).next_power_of_two().isqrt();
@@ -596,18 +760,23 @@ impl<T: Ord> LayeredIndex<T> {
 
             let Some(apply_change) = root.apply_change(change_action) else {
                 self.root = None;
+                self.layers.clear();
                 return;
             };
             let Some(rebalance) = root.rebalance(change_action.to_ignore_link()) else {
                 self.root = None;
+                self.layers.clear();
                 return;
             };
-            if apply_change.left || apply_change.right || rebalance {
+            if true.eq(apply_change.value()) || rebalance != 0 {
                 prev_layer_result.push(RebalanceEntry {
                     index: 0,
-                    space: root.space.clone(),
                     apply_change,
-                    apply_new_space: Balance::new(rebalance),
+                    apply_left_tree_change: Balance::new(Side::Left(0), rebalance.to_left().take()),
+                    apply_right_tree_change: Balance::new(
+                        Side::Right(0),
+                        rebalance.to_right().take(),
+                    ),
                 });
             }
 
@@ -623,6 +792,9 @@ impl<T: Ord> LayeredIndex<T> {
                 prev_layer_result = layer_result;
             }
         }
+        if matches!(change_action, SequenceChangeAction::Removed(_)) {
+            return;
+        }
         match self.root.as_ref() {
             Some(root) => {
                 let new_layer = match self.layers.is_empty() {
@@ -633,21 +805,87 @@ impl<T: Ord> LayeredIndex<T> {
                     self.layers.push(layer);
                 }
             }
-            None => self.root = IndexLayerEntry::right_shift(head.clone(), len),
+            None => self.root = IndexLayerEntry::move_center(head.clone(), Side::Right(len)),
         };
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::vec;
+impl<T: Ord> LayeredIndex<T> {
+    /// Checks every index link against the real list. Links are compared by address only and
+    /// never dereferenced, so a link to a freed block is reported instead of being read.
+    pub(super) fn validate(&self, head: &LinkType<T>, check_spaces: bool) -> Result<(), String> {
+        let mut nodes = Vec::new();
+        let mut current = (!head.is_empty()).then(|| head.clone());
 
+        while let Some(link) = current {
+            current = link.get_next();
+            nodes.push(link);
+        }
+        let Some(root) = self.root.as_ref() else {
+            return match self.layers.is_empty() {
+                true => Ok(()),
+                false => Err(format!("{} layers without a root", self.layers.len())),
+            };
+        };
+        // The blocks covered by each entry of the current layer, as `begin..end` positions.
+        let mut ranges = vec![0..nodes.len()];
+        let root_layer = std::slice::from_ref(root);
+        let layers = self.layers.iter().map(|layer| layer.indices.as_slice());
+
+        for (depth, entries) in std::iter::once(root_layer).chain(layers).enumerate() {
+            if entries.len() != ranges.len() {
+                return Err(format!("layer {depth} has {} entries", entries.len()));
+            }
+            let mut child_ranges = Vec::with_capacity(ranges.len() * 2);
+
+            for (i, (entry, range)) in entries.iter().zip(ranges).enumerate() {
+                let Some(position) = nodes.iter().position(|node| node.eq(&entry.link)) else {
+                    return Err(format!(
+                        "layer {depth} entry {i} links a block not in the list"
+                    ));
+                };
+                if !check_spaces {
+                    continue;
+                }
+                if !range.contains(&position) {
+                    return Err(format!(
+                        "layer {depth} entry {i} at {position} is outside {range:?}"
+                    ));
+                }
+                let mut space = entry.space.clone();
+                space.left_and_right(
+                    |v| *v = position - range.start,
+                    |v| *v = range.end - position - 1,
+                );
+                if entry.space != space {
+                    return Err(format!(
+                        "layer {depth} entry {i} records {:?}, real is {space:?}",
+                        entry.space
+                    ));
+                }
+                child_ranges.push(range.start..position);
+                child_ranges.push(position + 1..range.end);
+            }
+            ranges = match check_spaces {
+                true => child_ranges,
+                false => vec![0..nodes.len(); entries.len() * 2],
+            };
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
     use super::*;
     use crate::sbtree::SequenceList;
+    use std::vec;
 
     fn block<T: Ord>(value: T) -> SequenceBlock<T> {
         [value].into_iter().collect()
     }
+
     fn create_store<T: Ord>(
         data: impl Iterator<Item = T>,
     ) -> (SequenceList<SequenceBlock<T>>, LayeredIndex<T>) {
@@ -660,6 +898,7 @@ mod tests {
 
         return (store, index);
     }
+
     fn index_to_vec<'a, T: Ord>(index: &'a LayeredIndex<T>) -> Vec<Vec<&'a T>> {
         let mut result = Vec::with_capacity(index.layers.len());
 
@@ -671,12 +910,14 @@ mod tests {
             result
         })
     }
+
     fn root_to_vec<'a, T: Ord>(root: Option<&'a IndexLayerEntry<T>>) -> Vec<&'a T> {
         if let Some(root) = root {
             return entry_to_vec(root);
         }
         return Vec::new();
     }
+
     fn layer_to_vec<'a, T: Ord>(layer: &'a IndexLayer<T>) -> Vec<&'a T> {
         layer.indices.iter().fold(
             Vec::with_capacity(layer.indices.len()),
@@ -687,6 +928,7 @@ mod tests {
             },
         )
     }
+
     fn entry_to_vec<'a, T: Ord>(entry: &'a IndexLayerEntry<T>) -> Vec<&'a T> {
         entry.link.as_ref().unwrap().value.to_vec()
     }
@@ -727,6 +969,7 @@ mod tests {
         }
         return result;
     }
+
     fn remove<T: Ord + Debug>(
         store: &mut SequenceList<SequenceBlock<T>>,
         index: &mut LayeredIndex<T>,
@@ -762,70 +1005,115 @@ mod tests {
         return result;
     }
 
-    #[test]
-    fn test_inital_balance() {
-        let (_store, index) = create_store(-100..=100);
-        assert_eq!(root_to_vec(index.root.as_ref()), vec![&0]);
-        assert_eq!(index.layers.len(), 4);
+    mod build {
+        use super::*;
 
-        assert_eq!(index.layers[0].indices.len(), 2);
-        assert_eq!(index.layers[0].spaces(), 4);
-        assert_eq!(layer_to_vec(&index.layers[0]), vec![&-50, &50]);
+        #[test]
+        fn test_inital_balance() {
+            let (_store, index) = create_store(-100..=100);
+            assert_eq!(root_to_vec(index.root.as_ref()), vec![&0]);
+            assert_eq!(index.layers.len(), 4);
 
-        assert_eq!(index.layers[1].indices.len(), 4);
-        assert_eq!(index.layers[1].spaces(), 8);
-        assert_eq!(layer_to_vec(&index.layers[1]), vec![&-74, &-25, &25, &74]);
+            assert_eq!(index.layers[0].indices.len(), 2);
+            assert_eq!(index.layers[0].spaces(), 4);
+            assert_eq!(layer_to_vec(&index.layers[0]), vec![&-51, &51]);
 
-        assert_eq!(index.layers[2].indices.len(), 8);
-        assert_eq!(index.layers[2].spaces(), 16);
-        assert_eq!(
-            layer_to_vec(&index.layers[2]),
-            vec![&-86, &-62, &-37, &-13, &13, &37, &62, &86]
-        );
+            assert_eq!(index.layers[1].indices.len(), 4);
+            assert_eq!(index.layers[1].spaces(), 8);
+            assert_eq!(layer_to_vec(&index.layers[1]), vec![&-76, &-25, &25, &76]);
 
-        assert_eq!(index.layers[3].indices.len(), 16);
-        assert_eq!(index.layers[3].spaces(), 32);
-        assert_eq!(
-            layer_to_vec(&index.layers[3]),
-            vec![
-                &-91, &-80, &-68, &-57, &-43, &-31, &-19, &-8, &8, &19, &31, &43, &57, &68, &80,
-                &91
-            ]
-        );
+            assert_eq!(index.layers[2].indices.len(), 8);
+            assert_eq!(index.layers[2].spaces(), 16);
+            assert_eq!(
+                layer_to_vec(&index.layers[2]),
+                vec![&-89, &-63, &-38, &-12, &12, &38, &63, &89]
+            );
+
+            assert_eq!(index.layers[3].indices.len(), 16);
+            assert_eq!(index.layers[3].spaces(), 32);
+            assert_eq!(
+                layer_to_vec(&index.layers[3]),
+                vec![
+                    &-95, &-82, &-70, &-57, &-45, &-31, &-19, &-6, &6, &19, &31, &45, &57, &70,
+                    &82, &95
+                ]
+            );
+        }
+
+        #[test]
+        fn test_fresh_index_counts_match_the_list() {
+            for len in 0..=300 {
+                let (store, index) = create_store(0..len);
+                assert_eq!(index.validate(store.head_link(), true), Ok(()), "len {len}");
+            }
+        }
     }
 
-    #[test]
-    fn test_rebalance_add() {
-        let (mut store, mut index) = create_store(-1..=1);
-        assert!(index.root.is_none());
-        assert_eq!(index.layers.len(), 0);
+    mod rebalance {
+        use super::*;
 
-        assert_eq!(add(&mut store, &mut index, -50..=-40), Vec::new());
-        assert_eq!(index.layers.len(), 0);
-        assert_eq!(root_to_vec(index.root.as_ref()), vec![&-45]);
+        #[test]
+        fn test_fix_balance_counts_both_directions() {
+            // Removing from one end makes that side too small, so the cursor steps to the other.
+            for (removed, expected) in [(1, 5), (8, 4)] {
+                let (mut store, mut index) = create_store(1..=8);
+                // Seven blocks remain, which is exactly enough for three on each side.
+                let root = index.root.as_mut().unwrap();
+                root.link = store
+                    .find(|item| item.find_bound(&4).to_cmp_value())
+                    .value()
+                    .unwrap()
+                    .clone();
+                root.space = Balance {
+                    offset: Side::Right(4),
+                    rest: 3,
+                };
+                if removed == 8 {
+                    root.link = root.link.get_next().unwrap();
+                    root.space = Balance {
+                        offset: Side::Right(3),
+                        rest: 4,
+                    };
+                }
+                assert_eq!(remove(&mut store, &mut index, removed..=removed), vec![]);
+                assert_eq!(root_to_vec(index.root.as_ref()), vec![&expected]);
+                assert_eq!(index.validate(store.head_link(), true), Ok(()));
+            }
+        }
 
-        assert_eq!(add(&mut store, &mut index, 40..=50), Vec::new());
-        assert_eq!(index.layers.len(), 1);
+        #[test]
+        fn test_rebalance_add() {
+            let (mut store, mut index) = create_store(-1..=1);
+            assert!(index.root.is_none());
+            assert_eq!(index.layers.len(), 0);
 
-        assert_eq!(root_to_vec(index.root.as_ref()), vec![&-1]);
-        assert_eq!(layer_to_vec(&index.layers[0]), vec![&-44, &42]);
-    }
+            assert_eq!(add(&mut store, &mut index, -50..=-40), Vec::new());
+            assert_eq!(index.layers.len(), 0);
+            assert_eq!(root_to_vec(index.root.as_ref()), vec![&-45]);
 
-    #[test]
-    fn test_rebalance_remove() {
-        let (mut store, mut index) =
-            create_store((-50..=-40).into_iter().chain(-1..=1).chain(40..=50));
+            assert_eq!(add(&mut store, &mut index, 40..=50), Vec::new());
+            assert_eq!(index.layers.len(), 1);
 
-        assert_eq!(index.layers.len(), 1);
-        assert_eq!(root_to_vec(index.root.as_ref()), vec![&0]);
-        assert_eq!(layer_to_vec(&index.layers[0]), vec![&-44, &44]);
+            assert_eq!(root_to_vec(index.root.as_ref()), vec![&-1]);
+            assert_eq!(layer_to_vec(&index.layers[0]), vec![&-45, &43]);
+        }
 
-        assert_eq!(remove(&mut store, &mut index, 40..=50), vec![]);
-        assert_eq!(index.layers.len(), 0);
-        assert_eq!(root_to_vec(index.root.as_ref()), vec![&-42]);
+        #[test]
+        fn test_rebalance_remove() {
+            let (mut store, mut index) =
+                create_store((-50..=-40).into_iter().chain(-1..=1).chain(40..=50));
 
-        assert_eq!(remove(&mut store, &mut index, -50..=-40), vec![]);
-        assert!(index.root.is_none());
-        assert_eq!(index.layers.len(), 0);
+            assert_eq!(index.layers.len(), 1);
+            assert_eq!(root_to_vec(index.root.as_ref()), vec![&0]);
+            assert_eq!(layer_to_vec(&index.layers[0]), vec![&-45, &45]);
+
+            assert_eq!(remove(&mut store, &mut index, 40..=50), vec![]);
+            assert_eq!(index.layers.len(), 0);
+            assert_eq!(root_to_vec(index.root.as_ref()), vec![&-42]);
+
+            assert_eq!(remove(&mut store, &mut index, -50..=-40), vec![]);
+            assert!(index.root.is_none());
+            assert_eq!(index.layers.len(), 0);
+        }
     }
 }

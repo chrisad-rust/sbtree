@@ -24,11 +24,11 @@ impl<T> SequenceBound<T> {
     }
     pub fn to_cmp_value(&self) -> std::cmp::Ordering {
         match self {
-            SequenceBound::Equal(_) => std::cmp::Ordering::Equal,
-            SequenceBound::None | SequenceBound::Upper(_) | SequenceBound::UpperTail(_) => {
-                std::cmp::Ordering::Less
+            SequenceBound::Lower(_) | SequenceBound::Upper(_) | SequenceBound::Equal(_) => {
+                std::cmp::Ordering::Equal
             }
-            SequenceBound::Lower(_) | SequenceBound::LowerHead(_) => std::cmp::Ordering::Greater,
+            SequenceBound::None | SequenceBound::UpperTail(_) => std::cmp::Ordering::Less,
+            SequenceBound::LowerHead(_) => std::cmp::Ordering::Greater,
         }
     }
 }

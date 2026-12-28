@@ -67,48 +67,96 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
                 .unwrap_or(SequenceBound::None),
             |item| item.find_bound(&value).to_cmp_value(),
         );
-        let create_new_block = match &mut data_bound {
-            SequenceBound::None | SequenceBound::Equal(_) => return Some(value),
+        let insert_new_block = match &mut data_bound {
+            SequenceBound::None => return Some(value),
+            SequenceBound::Equal(link) => match link.as_mut() {
+                Some(node) => match node.value.is_full() {
+                    true => {
+                        if matches!(node.value.find_bound(&value), SequenceBound::Equal(_)) {
+                            return Some(value);
+                        }
+                        let mut new_block = node.value.split_off_upper();
+                        let insert_result = match new_block.find_bound(&value) {
+                            SequenceBound::None
+                            | SequenceBound::Equal(_)
+                            | SequenceBound::LowerHead(_) => node.value.insert(value),
+                            SequenceBound::Lower(_)
+                            | SequenceBound::Upper(_)
+                            | SequenceBound::UpperTail(_) => new_block.insert(value),
+                        };
+                        debug_assert!(
+                            insert_result.is_none(),
+                            "Failed to insert without data loss!"
+                        );
+                        Some(new_block)
+                    }
+                    false => {
+                        if let Some(value) = node.value.insert(value) {
+                            return Some(value);
+                        }
+                        None
+                    }
+                },
+                None => return Some(value),
+            },
             SequenceBound::Upper(link) | SequenceBound::UpperTail(link) => match link.as_mut() {
-                Some(node) => match (node.value.is_full(), node.prev.as_mut()) {
-                    (false, Some(_)) | (false, None) => node.value.insert(value),
-                    (true, Some(prev_node)) => {
-                        if prev_node.value.is_full() {
-                            Some(value)
+                Some(node) => match (node.value.is_full(), node.next.as_mut()) {
+                    (false, Some(_)) | (false, None) => {
+                        if let Some(value) = node.value.insert(value) {
+                            return Some(value);
+                        }
+                        None
+                    }
+                    (true, Some(next_node)) => {
+                        if next_node.value.is_full() {
+                            Some(SequenceBlock::from(vec![value]))
                         } else {
-                            prev_node.value.insert(value)
+                            if let Some(value) = next_node.value.insert(value) {
+                                return Some(value);
+                            }
+                            None
                         }
                     }
-                    (true, None) => Some(value),
+                    (true, None) => Some(SequenceBlock::from(vec![value])),
                 },
                 None => return Some(value),
             },
             SequenceBound::Lower(link) | SequenceBound::LowerHead(link) => match link.as_mut() {
-                Some(node) => match (node.value.is_full(), node.next.as_mut()) {
-                    (false, Some(_)) | (false, None) => node.value.insert(value),
-                    (true, Some(next_node)) => {
-                        if next_node.value.is_full() {
-                            Some(value)
+                Some(node) => match (node.value.is_full(), node.prev.as_mut()) {
+                    (false, Some(_)) | (false, None) => {
+                        if let Some(value) = node.value.insert(value) {
+                            return Some(value);
+                        }
+                        None
+                    }
+                    (true, Some(prev_node)) => {
+                        if prev_node.value.is_full() {
+                            Some(SequenceBlock::from(vec![value]))
                         } else {
-                            next_node.value.insert(value)
+                            if let Some(value) = prev_node.value.insert(value) {
+                                return Some(value);
+                            }
+                            None
                         }
                     }
-                    (true, None) => Some(value),
+                    (true, None) => Some(SequenceBlock::from(vec![value])),
                 },
                 None => return Some(value),
             },
         };
-        if let Some(value) = create_new_block {
-            let (insert_result, new_block) = self
-                .data
-                .insert_at_bound(data_bound, SequenceBlock::from(vec![value]));
+        if let Some(new_block) = insert_new_block {
+            let insert_bound = match data_bound {
+                SequenceBound::Equal(link) => SequenceBound::Upper(link),
+                bound => bound,
+            };
+            let (insert_result, new_link) = self.data.insert_at_bound(insert_bound, new_block);
 
             if let Some(block) = insert_result {
                 return block.into_iter().next();
             }
             self.index.rebalance(
                 self.data.head_link(),
-                &SequenceChangeAction::Added(new_block),
+                &SequenceChangeAction::Added(new_link),
                 self.data.len(),
             );
         }
@@ -129,36 +177,50 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
         };
         let remove_block = link.as_ref().is_some_and(|item| item.value.len() == 1);
 
-        self.len -= 1;
-
-        if remove_block {
+        let removed = if remove_block {
             self.index.rebalance(
                 self.data.head_link(),
                 &SequenceChangeAction::Removed(link.clone()),
                 self.data.len(),
             );
-            return self
-                .data
+            self.data
                 .remove_at_bound(SequenceBound::Equal(link))
-                .and_then(|mut item| item.remove(value));
+                .and_then(|mut item| item.remove(value))
         } else {
-            return link.as_mut().and_then(|item| item.value.remove(value));
+            link.as_mut().and_then(|item| item.value.remove(value))
+        };
+        // `Equal` means "inside this block's range", so the value may still be absent.
+        if removed.is_some() {
+            self.len -= 1;
         }
+        return removed;
     }
 
     fn pop_lower_bound(&mut self) -> Option<T> {
-        let (removed, block_empty) = match self.data.lower_bound_mut() {
-            Some(block) => (block.pop_lower_bound(), block.is_empty()),
-            None => (None, false),
-        };
-        if block_empty {
+        // The index locates the block by comparing its values, so it has to be told while the
+        // block still holds its last one.
+        let remove_block = self
+            .data
+            .lower_bound()
+            .is_some_and(|block| block.len() == 1);
+
+        if remove_block {
             self.index.rebalance(
                 self.data.head_link(),
                 &SequenceChangeAction::Removed(self.data.head_link().clone()),
                 self.data.len(),
             );
-            self.data.pop_lower_bound();
         }
+        let removed = match remove_block {
+            true => self
+                .data
+                .pop_lower_bound()
+                .and_then(|mut block| block.pop_lower_bound()),
+            false => self
+                .data
+                .lower_bound_mut()
+                .and_then(|block| block.pop_lower_bound()),
+        };
         if removed.is_some() {
             self.len -= 1;
         }
@@ -166,18 +228,30 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
     }
 
     fn pop_upper_bound(&mut self) -> Option<T> {
-        let (removed, block_empty) = match self.data.upper_bound_mut() {
-            Some(block) => (block.pop_upper_bound(), block.is_empty()),
-            None => (None, false),
-        };
-        if block_empty {
+        // The index locates the block by comparing its values, so it has to be told while the
+        // block still holds its last one.
+        let remove_block = self
+            .data
+            .upper_bound()
+            .is_some_and(|block| block.len() == 1);
+
+        if remove_block {
             self.index.rebalance(
                 self.data.head_link(),
                 &SequenceChangeAction::Removed(self.data.tail_link().clone()),
                 self.data.len(),
             );
-            self.data.pop_upper_bound();
         }
+        let removed = match remove_block {
+            true => self
+                .data
+                .pop_upper_bound()
+                .and_then(|mut block| block.pop_upper_bound()),
+            false => self
+                .data
+                .upper_bound_mut()
+                .and_then(|block| block.pop_upper_bound()),
+        };
         if removed.is_some() {
             self.len -= 1;
         }
@@ -261,142 +335,469 @@ impl<T: Ord> Iterator for SBtreeIntoIterator<T> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use fastrand::Rng;
     use std::vec;
 
-    use super::*;
-
-    #[test]
-    fn test_insert() {
-        let mut seq = SBtree::new();
-
-        assert_eq!(seq.insert(10), None);
-        assert_eq!(seq.lower_bound(), Some(&10));
-        assert_eq!(seq.upper_bound(), Some(&10));
-        assert_eq!(seq.find_bound(&5), SequenceBound::LowerHead(&10));
-        assert_eq!(seq.insert(5), None);
-        assert_eq!(seq.lower_bound(), Some(&5));
-        assert_eq!(seq.upper_bound(), Some(&10));
-        assert_eq!(seq.find_bound(&15), SequenceBound::UpperTail(&10));
-        assert_eq!(seq.insert(15), None);
-        assert_eq!(seq.lower_bound(), Some(&5));
-        assert_eq!(seq.upper_bound(), Some(&15));
-        assert_eq!(seq.find_bound(&7), SequenceBound::Lower(&10));
-        assert_eq!(seq.insert(7), None);
-        assert_eq!(seq.lower_bound(), Some(&5));
-        assert_eq!(seq.upper_bound(), Some(&15));
-        assert_eq!(seq.find_bound(&12), SequenceBound::Lower(&15));
-        assert_eq!(seq.insert(12), None);
-        assert_eq!(seq.lower_bound(), Some(&5));
-        assert_eq!(seq.upper_bound(), Some(&15));
-        assert_eq!(seq.find_bound(&10), SequenceBound::Equal(&10));
-        assert_eq!(seq.insert(10), Some(10));
-        assert_eq!(seq.len(), 5);
-        assert_eq!(seq, SBtree::from(vec![5, 7, 10, 12, 15]));
+    impl<T: Ord + std::fmt::Debug> SBtree<T> {
+        /// Block-by-block view of the data list, for diagnosing ordering faults.
+        fn blocks(&self) -> Vec<Vec<&T>> {
+            self.data
+                .to_vec()
+                .into_iter()
+                .map(|block| block.to_vec())
+                .collect()
+        }
     }
 
-    #[test]
-    fn test_dublicate_insert() {
-        let mut seq: SBtree<i32> = [3].into_iter().collect();
+    mod insert {
+        use super::*;
 
-        assert_eq!(seq.len(), 1);
-        assert!(!seq.is_empty());
-        assert_eq!(seq.lower_bound().cloned(), Some(3));
-        assert_eq!(seq.upper_bound().cloned(), Some(3));
-        assert_eq!(seq.insert(3), Some(3));
-        assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![3]);
+        #[test]
+        fn test_insert() {
+            let mut seq = SBtree::new();
+
+            assert_eq!(seq.insert(10), None);
+            assert_eq!(seq.lower_bound(), Some(&10));
+            assert_eq!(seq.upper_bound(), Some(&10));
+            assert_eq!(seq.find_bound(&5), SequenceBound::LowerHead(&10));
+            assert_eq!(seq.insert(5), None);
+            assert_eq!(seq.lower_bound(), Some(&5));
+            assert_eq!(seq.upper_bound(), Some(&10));
+            assert_eq!(seq.find_bound(&15), SequenceBound::UpperTail(&10));
+            assert_eq!(seq.insert(15), None);
+            assert_eq!(seq.lower_bound(), Some(&5));
+            assert_eq!(seq.upper_bound(), Some(&15));
+            assert_eq!(seq.find_bound(&7), SequenceBound::Lower(&10));
+            assert_eq!(seq.insert(7), None);
+            assert_eq!(seq.lower_bound(), Some(&5));
+            assert_eq!(seq.upper_bound(), Some(&15));
+            assert_eq!(seq.find_bound(&12), SequenceBound::Lower(&15));
+            assert_eq!(seq.insert(12), None);
+            assert_eq!(seq.lower_bound(), Some(&5));
+            assert_eq!(seq.upper_bound(), Some(&15));
+            assert_eq!(seq.find_bound(&10), SequenceBound::Equal(&10));
+            assert_eq!(seq.insert(10), Some(10));
+            assert_eq!(seq.len(), 5);
+            assert_eq!(seq, SBtree::from(vec![5, 7, 10, 12, 15]));
+        }
+
+        #[test]
+        fn test_dublicate_insert() {
+            let mut seq: SBtree<i32> = [3].into_iter().collect();
+
+            assert_eq!(seq.len(), 1);
+            assert!(!seq.is_empty());
+            assert_eq!(seq.lower_bound().cloned(), Some(3));
+            assert_eq!(seq.upper_bound().cloned(), Some(3));
+            assert_eq!(seq.insert(3), Some(3));
+            assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![3]);
+        }
+
+        #[test]
+        fn test_insert_into_full_block_keeps_order() {
+            // Build two blocks where the *second* is full and the *first* has free space,
+            // then append a value above everything. The overflow path must spill forward
+            // (or allocate a new block) -- never backward into the lower block.
+            let mut seq = SBtree::new();
+
+            for value in 1..=6 {
+                assert_eq!(seq.insert(value), None);
+            }
+            // Block 1 is now full, so this opens block 2.
+            for value in 7..=12 {
+                assert_eq!(seq.insert(value), None);
+            }
+            // Free up space in block 1 while block 2 stays full.
+            for value in 1..=3 {
+                assert_eq!(seq.remove(&value), Some(value));
+            }
+
+            assert_eq!(seq.insert(13), None);
+            assert_eq!(seq.len(), 10);
+            assert_eq!(
+                seq.into_iter().collect::<Vec<i32>>(),
+                vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+            );
+        }
+
+        #[test]
+        fn test_insert_duplicate_into_full_block_is_rejected() {
+            for duplicate in 1..=6 {
+                let mut seq = SBtree::from((1..=6).collect::<Vec<i32>>());
+
+                assert_eq!(seq.insert(duplicate), Some(duplicate));
+                assert_eq!(seq.len(), 6);
+                assert_eq!(seq.blocks(), vec![vec![&1, &2, &3, &4, &5, &6]]);
+            }
+        }
+
+        #[test]
+        fn test_insert_lands_inside_the_block_after_a_converged_scan() {
+            // The backward half of the convergent scan stops on a block that sorts below the
+            // value and must not conclude the value belongs in the gap right after it: the
+            // value can still belong *inside* the following block. Here 40 belongs inside
+            // [37, 39, 41], not between [24, 27, 30, 32] and it.
+            let mut seq = SBtree::new();
+
+            for value in [39, 24, 30, 10, 18, 15, 17, 0, 37, 32, 41, 23, 27, 40] {
+                seq.insert(value);
+            }
+            assert_eq!(
+                seq.blocks()
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect::<Vec<i32>>(),
+                vec![0, 10, 15, 17, 18, 23, 24, 27, 30, 32, 37, 39, 40, 41]
+            );
+        }
+
+        #[test]
+        fn test_insert_inside_full_block_keeps_order() {
+            // Minimal shrink of the randomized stress failure. After the first seven
+            // inserts the layout is [[7], [14, 20, 25, 28, 29, 30]]; 27 then belongs
+            // *strictly inside* the full second block, which no spill direction can
+            // satisfy -- the block has to give up a slot.
+            let mut seq = SBtree::new();
+
+            for value in [29, 14, 30, 20, 28, 25, 7, 10, 27] {
+                seq.insert(value);
+            }
+            assert_eq!(
+                seq.blocks()
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .collect::<Vec<i32>>(),
+                vec![7, 10, 14, 20, 25, 27, 28, 29, 30]
+            );
+        }
     }
 
-    #[test]
-    fn test_remove_mid() {
-        let mut seq: SBtree<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
+    mod remove {
+        use super::*;
 
-        assert_eq!(seq.remove(&3), Some(3));
-        assert_eq!(seq.len(), 5);
-        assert!(!seq.is_empty());
-        assert_eq!(
-            seq.into_iter().collect::<Vec<i32>>(),
-            vec![-100, -50, 0, 50, 100]
-        );
+        #[test]
+        fn test_remove_mid() {
+            let mut seq: SBtree<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
+
+            assert_eq!(seq.remove(&3), Some(3));
+            assert_eq!(seq.len(), 5);
+            assert!(!seq.is_empty());
+            assert_eq!(
+                seq.into_iter().collect::<Vec<i32>>(),
+                vec![-100, -50, 0, 50, 100]
+            );
+        }
+
+        #[test]
+        fn test_pop_lower_bound() {
+            let mut seq: SBtree<i32> = [0, 50, -50].into_iter().collect();
+
+            assert_eq!(seq.pop_lower_bound(), Some(-50));
+            assert_eq!(seq.pop_lower_bound(), Some(0));
+            assert_eq!(seq.pop_lower_bound(), Some(50));
+            assert!(seq.is_empty());
+            assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![]);
+        }
+
+        #[test]
+        fn test_pop_upper_bound() {
+            let mut seq: SBtree<i32> = [0, 50, -50].into_iter().collect();
+
+            assert_eq!(seq.pop_upper_bound(), Some(50));
+            assert_eq!(seq.pop_upper_bound(), Some(0));
+            assert_eq!(seq.pop_upper_bound(), Some(-50));
+            assert!(seq.is_empty());
+            assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![]);
+        }
+
+        #[test]
+        fn test_remove_absent_value_inside_block_range_keeps_len() {
+            let mut seq = SBtree::from(vec![1, 3]);
+
+            assert_eq!(seq.remove(&2), None);
+            assert_eq!(seq.len(), 2);
+        }
     }
 
-    #[test]
-    fn test_pop_lower_bound() {
-        let mut seq: SBtree<i32> = [0, 50, -50].into_iter().collect();
+    mod lookup {
+        use super::*;
 
-        assert_eq!(seq.pop_lower_bound(), Some(-50));
-        assert_eq!(seq.pop_lower_bound(), Some(0));
-        assert_eq!(seq.pop_lower_bound(), Some(50));
-        assert!(seq.is_empty());
-        assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![]);
+        #[test]
+        fn test_find_bound() {
+            let empty_block = SBtree::<i32>::new();
+
+            assert_eq!(empty_block.find_bound(&0), SequenceBound::None);
+
+            let block: SBtree<i32> = [0, 50, -50].into_iter().collect();
+
+            assert_eq!(block.find_bound(&0), SequenceBound::Equal(&0));
+            assert_eq!(block.find_bound(&-100), SequenceBound::LowerHead(&-50));
+            assert_eq!(block.find_bound(&100), SequenceBound::UpperTail(&50));
+            assert_eq!(block.find_bound(&-10), SequenceBound::Lower(&0));
+            assert_eq!(block.find_bound(&10), SequenceBound::Lower(&50));
+        }
+
+        #[test]
+        fn test_compare() {
+            assert_ne!(
+                SBtree::<i32>::from(vec![1, 2, 3]),
+                SBtree::<i32>::from(vec![1, 3]),
+            );
+            assert_eq!(
+                SBtree::<i32>::from(vec![7, 6, 9]),
+                SBtree::<i32>::from(vec![9, 7, 6]),
+            );
+            assert_eq!(
+                SBtree::<i32>::from(vec![1, 2, 3]).cmp(&SBtree::<i32>::from(vec![])),
+                std::cmp::Ordering::Greater
+            );
+            assert_eq!(
+                SBtree::<i32>::from(vec![1, 3]).cmp(&SBtree::<i32>::from(vec![1, 2, 3])),
+                std::cmp::Ordering::Equal
+            );
+            assert_eq!(
+                SBtree::<i32>::from(vec![5, 15]).cmp(&SBtree::<i32>::from(vec![0, 10])),
+                std::cmp::Ordering::Greater
+            );
+            assert_eq!(
+                SBtree::<i32>::from(vec![5, 15]).cmp(&SBtree::<i32>::from(vec![10, 20])),
+                std::cmp::Ordering::Less
+            );
+            assert_eq!(
+                SBtree::<i32>::from(vec![3, 6, 9]),
+                SBtree::<i32>::from(vec![9, 3, 6])
+            );
+            assert_eq!(
+                SBtree::<i32>::from(vec![3, 6, 9]).cmp(&SBtree::<i32>::from(vec![9, 3, 6])),
+                std::cmp::Ordering::Equal
+            );
+            assert_eq!(
+                SBtree::<i32>::from(vec![10, 15, 20]).cmp(&SBtree::<i32>::from(vec![-5, 0, 5])),
+                std::cmp::Ordering::Greater
+            );
+            assert_eq!(
+                SBtree::<i32>::from(vec![10, 15, 20]).cmp(&SBtree::<i32>::from(vec![21, 25, 30])),
+                std::cmp::Ordering::Less
+            );
+        }
     }
 
-    #[test]
-    fn test_pop_upper_bound() {
-        let mut seq: SBtree<i32> = [0, 50, -50].into_iter().collect();
+    mod model {
+        use super::*;
 
-        assert_eq!(seq.pop_upper_bound(), Some(50));
-        assert_eq!(seq.pop_upper_bound(), Some(0));
-        assert_eq!(seq.pop_upper_bound(), Some(-50));
-        assert!(seq.is_empty());
-        assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![]);
+        /// Only ever read through `Debug` in failure messages, which dead-code analysis ignores.
+        #[derive(Debug)]
+        #[allow(dead_code)]
+        enum Op {
+            Insert(i32),
+            Remove(i32),
+            PopLower,
+            PopUpper,
+        }
+
+        /// Drives random operation sequences against a `BTreeSet` model, checking the full
+        /// block layout after every single step so a divergence names the operation that
+        /// caused it rather than surfacing thousands of operations later.
+        fn assert_matches_model_under_random_ops(
+            seeds: std::ops::Range<u64>,
+            steps: usize,
+            domain: i32,
+        ) {
+            for seed in seeds {
+                let mut rng = Rng::with_seed(seed);
+                let mut seq = SBtree::new();
+                let mut model = std::collections::BTreeSet::new();
+                let mut log: Vec<Op> = Vec::new();
+
+                for _ in 0..steps {
+                    let value = rng.i32(0..domain);
+
+                    match rng.u32(0..100) {
+                        0..=54 => {
+                            log.push(Op::Insert(value));
+                            assert_eq!(
+                                seq.insert(value).is_none(),
+                                model.insert(value),
+                                "seed {seed} insert({value}) disagreed\nops: {log:?}"
+                            );
+                        }
+                        55..=89 => {
+                            log.push(Op::Remove(value));
+                            assert_eq!(
+                                seq.remove(&value),
+                                model.take(&value),
+                                "seed {seed} remove({value}) disagreed\nops: {log:?}"
+                            );
+                        }
+                        90..=94 => {
+                            log.push(Op::PopLower);
+                            let expected = model.iter().next().copied();
+                            expected.map(|item| model.remove(&item));
+                            assert_eq!(
+                                seq.pop_lower_bound(),
+                                expected,
+                                "seed {seed} pop_lower_bound disagreed\nops: {log:?}"
+                            );
+                        }
+                        _ => {
+                            log.push(Op::PopUpper);
+                            let expected = model.iter().next_back().copied();
+                            expected.map(|item| model.remove(&item));
+                            assert_eq!(
+                                seq.pop_upper_bound(),
+                                expected,
+                                "seed {seed} pop_upper_bound disagreed\nops: {log:?}"
+                            );
+                        }
+                    }
+
+                    let flat: Vec<i32> = seq.blocks().into_iter().flatten().copied().collect();
+                    let expected: Vec<i32> = model.iter().copied().collect();
+
+                    assert_eq!(
+                        flat,
+                        expected,
+                        "seed {seed} diverged after {:?}\nblocks: {:?}\nops: {log:?}",
+                        log.last().unwrap(),
+                        seq.blocks()
+                    );
+                    if let Err(problem) = seq.index.validate(seq.data.head_link(), true) {
+                        panic!(
+                            "seed {seed} index invalid: {problem}\nafter {} ops, last {:?}",
+                            log.len(),
+                            log.last()
+                        );
+                    }
+                    assert_eq!(
+                        seq.len(),
+                        model.len(),
+                        "seed {seed} length diverged\nops: {log:?}"
+                    );
+                    assert_eq!(
+                        seq.lower_bound(),
+                        model.first(),
+                        "seed {seed} lower_bound diverged"
+                    );
+                    assert_eq!(
+                        seq.upper_bound(),
+                        model.last(),
+                        "seed {seed} upper_bound diverged"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn test_random_ops_small_domain_match_model() {
+            // A tight value domain forces duplicate rejection and repeated block churn.
+            assert_matches_model_under_random_ops(1..150, 120, 25);
+        }
+
+        #[test]
+        fn test_random_ops_wide_domain_match_model() {
+            // A wide domain builds many blocks and exercises deeper index layers.
+            assert_matches_model_under_random_ops(1..40, 400, 5000);
+        }
+
+        #[test]
+        fn test_stress_insert_only_matches_btreeset() {
+            let mut seq = SBtree::new();
+            let mut model = std::collections::BTreeSet::new();
+            let mut rng = Rng::with_seed(1);
+
+            for _ in 0..2000 {
+                let value = rng.i32(0..500);
+
+                assert_eq!(seq.insert(value).is_none(), model.insert(value));
+                assert_eq!(seq.len(), model.len());
+                assert_eq!(seq.lower_bound(), model.first());
+                assert_eq!(seq.upper_bound(), model.last());
+            }
+            assert_eq!(
+                seq.into_iter().collect::<Vec<i32>>(),
+                model.into_iter().collect::<Vec<i32>>()
+            );
+        }
+
+        #[test]
+        fn test_stress_insert_remove_matches_btreeset() {
+            let mut seq = SBtree::new();
+            let mut model = std::collections::BTreeSet::new();
+            let mut rng = Rng::with_seed(1);
+
+            for _ in 0..4000 {
+                let value = rng.i32(0..300);
+
+                if rng.u32(0..100) < 60 {
+                    assert_eq!(seq.insert(value).is_none(), model.insert(value));
+                } else {
+                    assert_eq!(seq.remove(&value), model.take(&value));
+                }
+                assert_eq!(seq.len(), model.len());
+                assert_eq!(seq.lower_bound(), model.first());
+                assert_eq!(seq.upper_bound(), model.last());
+            }
+            assert_eq!(
+                seq.into_iter().collect::<Vec<i32>>(),
+                model.into_iter().collect::<Vec<i32>>()
+            );
+        }
     }
 
-    #[test]
-    fn test_find_bound() {
-        let empty_block = SBtree::<i32>::new();
+    mod index {
+        use super::*;
 
-        assert_eq!(empty_block.find_bound(&0), SequenceBound::None);
+        /// Grows a tree and then shrinks it from the upper end, validating the index throughout.
+        fn assert_index_valid_while_shrinking(check_spaces: bool) {
+            let mut rng = Rng::with_seed(1);
+            let mut seq = SBtree::new();
 
-        let block: SBtree<i32> = [0, 50, -50].into_iter().collect();
+            for _ in 0..600 {
+                seq.insert(rng.i32(0..4000));
+            }
+            while seq.pop_upper_bound().is_some() {
+                if let Err(problem) = seq.index.validate(seq.data.head_link(), check_spaces) {
+                    panic!("{problem} with {} values left", seq.len());
+                }
+            }
+        }
 
-        assert_eq!(block.find_bound(&0), SequenceBound::Equal(&0));
-        assert_eq!(block.find_bound(&-100), SequenceBound::LowerHead(&-50));
-        assert_eq!(block.find_bound(&100), SequenceBound::UpperTail(&50));
-        assert_eq!(block.find_bound(&-10), SequenceBound::Lower(&0));
-        assert_eq!(block.find_bound(&10), SequenceBound::Lower(&50));
-    }
+        #[test]
+        fn test_index_has_no_dangling_links_while_shrinking() {
+            assert_index_valid_while_shrinking(false);
+        }
 
-    #[test]
-    fn test_compare() {
-        assert_ne!(
-            SBtree::<i32>::from(vec![1, 2, 3]),
-            SBtree::<i32>::from(vec![1, 3]),
-        );
-        assert_eq!(
-            SBtree::<i32>::from(vec![7, 6, 9]),
-            SBtree::<i32>::from(vec![9, 7, 6]),
-        );
-        assert_eq!(
-            SBtree::<i32>::from(vec![1, 2, 3]).cmp(&SBtree::<i32>::from(vec![])),
-            std::cmp::Ordering::Greater
-        );
-        assert_eq!(
-            SBtree::<i32>::from(vec![1, 3]).cmp(&SBtree::<i32>::from(vec![1, 2, 3])),
-            std::cmp::Ordering::Equal
-        );
-        assert_eq!(
-            SBtree::<i32>::from(vec![5, 15]).cmp(&SBtree::<i32>::from(vec![0, 10])),
-            std::cmp::Ordering::Greater
-        );
-        assert_eq!(
-            SBtree::<i32>::from(vec![5, 15]).cmp(&SBtree::<i32>::from(vec![10, 20])),
-            std::cmp::Ordering::Less
-        );
-        assert_eq!(
-            SBtree::<i32>::from(vec![3, 6, 9]),
-            SBtree::<i32>::from(vec![9, 3, 6])
-        );
-        assert_eq!(
-            SBtree::<i32>::from(vec![3, 6, 9]).cmp(&SBtree::<i32>::from(vec![9, 3, 6])),
-            std::cmp::Ordering::Equal
-        );
-        assert_eq!(
-            SBtree::<i32>::from(vec![10, 15, 20]).cmp(&SBtree::<i32>::from(vec![-5, 0, 5])),
-            std::cmp::Ordering::Greater
-        );
-        assert_eq!(
-            SBtree::<i32>::from(vec![10, 15, 20]).cmp(&SBtree::<i32>::from(vec![21, 25, 30])),
-            std::cmp::Ordering::Less
-        );
+        #[test]
+        fn test_index_space_counts_match_the_list() {
+            assert_index_valid_while_shrinking(true);
+        }
+
+        #[test]
+        fn test_index_stays_valid_while_removing_in_random_order() {
+            // During a removal the block is still in the list, so nothing new may be built from it.
+            // Only a few seeds hit that case, which is why this runs many of them.
+            for seed in 0..40 {
+                let mut rng = Rng::with_seed(seed);
+                let mut values: Vec<i32> = (0..600).collect();
+                let mut seq = SBtree::new();
+
+                rng.shuffle(&mut values);
+                for value in &values {
+                    assert_eq!(seq.insert(*value), None);
+                }
+                rng.shuffle(&mut values);
+                for value in &values {
+                    assert_eq!(seq.remove(value), Some(*value));
+
+                    if let Err(problem) = seq.index.validate(seq.data.head_link(), true) {
+                        panic!("seed {seed}: {problem} with {} values left", seq.len());
+                    }
+                }
+                assert!(seq.is_empty());
+            }
+        }
     }
 }

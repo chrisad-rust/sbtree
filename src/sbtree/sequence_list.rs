@@ -75,7 +75,7 @@ impl<T: Ord> SequenceList<T> {
                     std::cmp::Ordering::Less => node.next.clone(),
                     std::cmp::Ordering::Equal => return SequenceBound::Equal(begin),
                     std::cmp::Ordering::Greater => {
-                        if begin.eq(&self.head) {
+                        if begin.eq(&self.head) || node.prev.is_empty() {
                             return SequenceBound::LowerHead(self.head.clone());
                         } else {
                             return SequenceBound::Lower(begin);
@@ -89,11 +89,10 @@ impl<T: Ord> SequenceList<T> {
                     std::cmp::Ordering::Greater => node.prev.clone(),
                     std::cmp::Ordering::Equal => return SequenceBound::Equal(end),
                     std::cmp::Ordering::Less => {
-                        if end.eq(&self.tail) {
+                        if end.eq(&self.tail) || node.next.is_empty() {
                             return SequenceBound::UpperTail(self.tail.clone());
-                        } else {
-                            return SequenceBound::Upper(end);
                         }
+                        return SequenceBound::Lower(node.next.clone());
                     }
                 },
                 None => return SequenceBound::LowerHead(self.head.clone()),
@@ -402,153 +401,166 @@ impl<T: Ord> IntoIterator for SequenceList<T> {
         let node = std::mem::replace(&mut self.head, NodeLink::new());
         let len = std::mem::replace(&mut self.len, 0);
         self.tail = NodeLink::new();
-        SequenceListIntoIter {
-            node: node,
-            len: len,
-        }
+        SequenceListIntoIter { node, len }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use std::vec;
 
-    use super::*;
+    mod insert {
+        use super::*;
 
-    #[test]
-    fn test_insert() {
-        let mut seq = SequenceList::new();
+        #[test]
+        fn test_insert() {
+            let mut seq = SequenceList::new();
 
-        assert_eq!(seq.insert(10), None);
-        assert_eq!(seq.lower_bound(), Some(&10));
-        assert_eq!(seq.upper_bound(), Some(&10));
-        assert_eq!(seq.find_bound(&5), SequenceBound::LowerHead(&10));
-        assert_eq!(seq.insert(5), None);
-        assert_eq!(seq.lower_bound(), Some(&5));
-        assert_eq!(seq.upper_bound(), Some(&10));
-        assert_eq!(seq.find_bound(&15), SequenceBound::UpperTail(&10));
-        assert_eq!(seq.insert(15), None);
-        assert_eq!(seq.lower_bound(), Some(&5));
-        assert_eq!(seq.upper_bound(), Some(&15));
-        assert_eq!(seq.find_bound(&7), SequenceBound::Lower(&10));
-        assert_eq!(seq.insert(7), None);
-        assert_eq!(seq.lower_bound(), Some(&5));
-        assert_eq!(seq.upper_bound(), Some(&15));
-        assert_eq!(seq.find_bound(&12), SequenceBound::Upper(&10));
-        assert_eq!(seq.insert(12), None);
-        assert_eq!(seq.lower_bound(), Some(&5));
-        assert_eq!(seq.upper_bound(), Some(&15));
-        assert_eq!(seq.find_bound(&10), SequenceBound::Equal(&10));
-        assert_eq!(seq.insert(10), Some(10));
-        assert_eq!(seq.len(), 5);
-        assert_eq!(seq, SequenceList::from(vec![5, 7, 10, 12, 15]));
+            assert_eq!(seq.insert(10), None);
+            assert_eq!(seq.lower_bound(), Some(&10));
+            assert_eq!(seq.upper_bound(), Some(&10));
+            assert_eq!(seq.find_bound(&5), SequenceBound::LowerHead(&10));
+            assert_eq!(seq.insert(5), None);
+            assert_eq!(seq.lower_bound(), Some(&5));
+            assert_eq!(seq.upper_bound(), Some(&10));
+            assert_eq!(seq.find_bound(&15), SequenceBound::UpperTail(&10));
+            assert_eq!(seq.insert(15), None);
+            assert_eq!(seq.lower_bound(), Some(&5));
+            assert_eq!(seq.upper_bound(), Some(&15));
+            assert_eq!(seq.find_bound(&7), SequenceBound::Lower(&10));
+            assert_eq!(seq.insert(7), None);
+            assert_eq!(seq.lower_bound(), Some(&5));
+            assert_eq!(seq.upper_bound(), Some(&15));
+            assert_eq!(seq.find_bound(&12), SequenceBound::Lower(&15));
+            assert_eq!(seq.insert(12), None);
+            assert_eq!(seq.lower_bound(), Some(&5));
+            assert_eq!(seq.upper_bound(), Some(&15));
+            assert_eq!(seq.find_bound(&10), SequenceBound::Equal(&10));
+            assert_eq!(seq.insert(10), Some(10));
+            assert_eq!(seq.len(), 5);
+            assert_eq!(seq, SequenceList::from(vec![5, 7, 10, 12, 15]));
+        }
+
+        #[test]
+        fn test_dublicate_insert() {
+            let mut seq: SequenceList<i32> = [3].into_iter().collect();
+
+            assert_eq!(seq.len(), 1);
+            assert!(!seq.is_empty());
+            assert_eq!(seq.lower_bound().cloned(), Some(3));
+            assert_eq!(seq.upper_bound().cloned(), Some(3));
+            assert_eq!(seq.insert(3), Some(3));
+            assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![3]);
+        }
     }
 
-    #[test]
-    fn test_dublicate_insert() {
-        let mut seq: SequenceList<i32> = [3].into_iter().collect();
+    mod remove {
+        use super::*;
 
-        assert_eq!(seq.len(), 1);
-        assert!(!seq.is_empty());
-        assert_eq!(seq.lower_bound().cloned(), Some(3));
-        assert_eq!(seq.upper_bound().cloned(), Some(3));
-        assert_eq!(seq.insert(3), Some(3));
-        assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![3]);
+        #[test]
+        fn test_remove_mid() {
+            let mut seq: SequenceList<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
+
+            assert_eq!(seq.remove(&3), Some(3));
+            assert_eq!(seq.len(), 5);
+            assert!(!seq.is_empty());
+            assert_eq!(
+                seq.into_iter().collect::<Vec<i32>>(),
+                vec![-100, -50, 0, 50, 100]
+            );
+        }
+
+        #[test]
+        fn test_pop_lower_bound() {
+            let mut seq: SequenceList<i32> = [0, 50, -50].into_iter().collect();
+
+            assert_eq!(seq.pop_lower_bound(), Some(-50));
+            assert_eq!(seq.pop_lower_bound(), Some(0));
+            assert_eq!(seq.pop_lower_bound(), Some(50));
+            assert!(seq.is_empty());
+            assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![]);
+        }
+
+        #[test]
+        fn test_pop_upper_bound() {
+            let mut seq: SequenceList<i32> = [0, 50, -50].into_iter().collect();
+
+            assert_eq!(seq.pop_upper_bound(), Some(50));
+            assert_eq!(seq.pop_upper_bound(), Some(0));
+            assert_eq!(seq.pop_upper_bound(), Some(-50));
+            assert!(seq.is_empty());
+            assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![]);
+        }
     }
 
-    #[test]
-    fn test_remove_mid() {
-        let mut seq: SequenceList<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
+    mod lookup {
+        use super::*;
 
-        assert_eq!(seq.remove(&3), Some(3));
-        assert_eq!(seq.len(), 5);
-        assert!(!seq.is_empty());
-        assert_eq!(
-            seq.into_iter().collect::<Vec<i32>>(),
-            vec![-100, -50, 0, 50, 100]
-        );
-    }
+        #[test]
+        fn test_find_bound() {
+            let empty_block = SequenceList::<i32>::new();
 
-    #[test]
-    fn test_pop_lower_bound() {
-        let mut seq: SequenceList<i32> = [0, 50, -50].into_iter().collect();
+            assert_eq!(empty_block.find_bound(&0), SequenceBound::None);
 
-        assert_eq!(seq.pop_lower_bound(), Some(-50));
-        assert_eq!(seq.pop_lower_bound(), Some(0));
-        assert_eq!(seq.pop_lower_bound(), Some(50));
-        assert!(seq.is_empty());
-        assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![]);
-    }
+            let block: SequenceList<i32> = [0, 50, -50].into_iter().collect();
 
-    #[test]
-    fn test_pop_upper_bound() {
-        let mut seq: SequenceList<i32> = [0, 50, -50].into_iter().collect();
+            assert_eq!(block.find_bound(&0), SequenceBound::Equal(&0));
+            assert_eq!(block.find_bound(&-100), SequenceBound::LowerHead(&-50));
+            assert_eq!(block.find_bound(&100), SequenceBound::UpperTail(&50));
+            assert_eq!(block.find_bound(&-10), SequenceBound::Lower(&0));
+            // Names the entry the value sorts at-or-inside, so the slot is before 50 --
+            // the same slot the old `Upper(&0)` label described.
+            assert_eq!(block.find_bound(&10), SequenceBound::Lower(&50));
+        }
 
-        assert_eq!(seq.pop_upper_bound(), Some(50));
-        assert_eq!(seq.pop_upper_bound(), Some(0));
-        assert_eq!(seq.pop_upper_bound(), Some(-50));
-        assert!(seq.is_empty());
-        assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![]);
-    }
-
-    #[test]
-    fn test_find_bound() {
-        let empty_block = SequenceList::<i32>::new();
-
-        assert_eq!(empty_block.find_bound(&0), SequenceBound::None);
-
-        let block: SequenceList<i32> = [0, 50, -50].into_iter().collect();
-
-        assert_eq!(block.find_bound(&0), SequenceBound::Equal(&0));
-        assert_eq!(block.find_bound(&-100), SequenceBound::LowerHead(&-50));
-        assert_eq!(block.find_bound(&100), SequenceBound::UpperTail(&50));
-        assert_eq!(block.find_bound(&-10), SequenceBound::Lower(&0));
-        assert_eq!(block.find_bound(&10), SequenceBound::Upper(&0));
-    }
-
-    #[test]
-    fn test_compare() {
-        assert_ne!(
-            SequenceList::<i32>::from(vec![1, 2, 3]),
-            SequenceList::<i32>::from(vec![1, 3]),
-        );
-        assert_eq!(
-            SequenceList::<i32>::from(vec![7, 6, 9]),
-            SequenceList::<i32>::from(vec![9, 7, 6]),
-        );
-        assert_eq!(
-            SequenceList::<i32>::from(vec![1, 2, 3]).cmp(&SequenceList::<i32>::from(vec![])),
-            std::cmp::Ordering::Greater
-        );
-        assert_eq!(
-            SequenceList::<i32>::from(vec![1, 3]).cmp(&SequenceList::<i32>::from(vec![1, 2, 3])),
-            std::cmp::Ordering::Equal
-        );
-        assert_eq!(
-            SequenceList::<i32>::from(vec![5, 15]).cmp(&SequenceList::<i32>::from(vec![0, 10])),
-            std::cmp::Ordering::Greater
-        );
-        assert_eq!(
-            SequenceList::<i32>::from(vec![5, 15]).cmp(&SequenceList::<i32>::from(vec![10, 20])),
-            std::cmp::Ordering::Less
-        );
-        assert_eq!(
-            SequenceList::<i32>::from(vec![3, 6, 9]),
-            SequenceList::<i32>::from(vec![9, 3, 6])
-        );
-        assert_eq!(
-            SequenceList::<i32>::from(vec![3, 6, 9]).cmp(&SequenceList::<i32>::from(vec![9, 3, 6])),
-            std::cmp::Ordering::Equal
-        );
-        assert_eq!(
-            SequenceList::<i32>::from(vec![10, 15, 20])
-                .cmp(&SequenceList::<i32>::from(vec![-5, 0, 5])),
-            std::cmp::Ordering::Greater
-        );
-        assert_eq!(
-            SequenceList::<i32>::from(vec![10, 15, 20])
-                .cmp(&SequenceList::<i32>::from(vec![21, 25, 30])),
-            std::cmp::Ordering::Less
-        );
+        #[test]
+        fn test_compare() {
+            assert_ne!(
+                SequenceList::<i32>::from(vec![1, 2, 3]),
+                SequenceList::<i32>::from(vec![1, 3]),
+            );
+            assert_eq!(
+                SequenceList::<i32>::from(vec![7, 6, 9]),
+                SequenceList::<i32>::from(vec![9, 7, 6]),
+            );
+            assert_eq!(
+                SequenceList::<i32>::from(vec![1, 2, 3]).cmp(&SequenceList::<i32>::from(vec![])),
+                std::cmp::Ordering::Greater
+            );
+            assert_eq!(
+                SequenceList::<i32>::from(vec![1, 3])
+                    .cmp(&SequenceList::<i32>::from(vec![1, 2, 3])),
+                std::cmp::Ordering::Equal
+            );
+            assert_eq!(
+                SequenceList::<i32>::from(vec![5, 15]).cmp(&SequenceList::<i32>::from(vec![0, 10])),
+                std::cmp::Ordering::Greater
+            );
+            assert_eq!(
+                SequenceList::<i32>::from(vec![5, 15])
+                    .cmp(&SequenceList::<i32>::from(vec![10, 20])),
+                std::cmp::Ordering::Less
+            );
+            assert_eq!(
+                SequenceList::<i32>::from(vec![3, 6, 9]),
+                SequenceList::<i32>::from(vec![9, 3, 6])
+            );
+            assert_eq!(
+                SequenceList::<i32>::from(vec![3, 6, 9])
+                    .cmp(&SequenceList::<i32>::from(vec![9, 3, 6])),
+                std::cmp::Ordering::Equal
+            );
+            assert_eq!(
+                SequenceList::<i32>::from(vec![10, 15, 20])
+                    .cmp(&SequenceList::<i32>::from(vec![-5, 0, 5])),
+                std::cmp::Ordering::Greater
+            );
+            assert_eq!(
+                SequenceList::<i32>::from(vec![10, 15, 20])
+                    .cmp(&SequenceList::<i32>::from(vec![21, 25, 30])),
+                std::cmp::Ordering::Less
+            );
+        }
     }
 }
