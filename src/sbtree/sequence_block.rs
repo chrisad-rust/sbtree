@@ -175,29 +175,16 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
         if self.is_empty() {
             return SequenceBound::None;
         }
-        let values = self.to_vec();
+        let stored = |index: usize| unsafe { self.values[index].assume_init_ref() };
+        let found = self.values[0..self.len]
+            .binary_search_by(|item| unsafe { item.assume_init_ref() }.cmp(value));
 
-        match values.binary_search(&value) {
-            Ok(index) => SequenceBound::Equal(values[index]),
-            Err(index) => {
-                if index >= self.len {
-                    SequenceBound::UpperTail(values.last().unwrap())
-                } else {
-                    let stored_value = values[index];
-
-                    match stored_value.cmp(value) {
-                        std::cmp::Ordering::Equal => SequenceBound::Equal(stored_value),
-                        std::cmp::Ordering::Greater => {
-                            if index == 0 {
-                                SequenceBound::LowerHead(stored_value)
-                            } else {
-                                SequenceBound::Lower(stored_value)
-                            }
-                        }
-                        std::cmp::Ordering::Less => SequenceBound::Upper(stored_value),
-                    }
-                }
-            }
+        // Without a match, `index` is the position of the first greater value.
+        match found {
+            Ok(index) => SequenceBound::Equal(stored(index)),
+            Err(0) => SequenceBound::LowerHead(stored(0)),
+            Err(index) if index == self.len => SequenceBound::UpperTail(stored(self.last_index())),
+            Err(index) => SequenceBound::Lower(stored(index)),
         }
     }
 }
