@@ -95,7 +95,7 @@ mod tests {
 
     #[test]
     fn link() {
-        let link;
+        let mut link;
         {
             let mut link_a = NodeLink::from(Node::from(5));
 
@@ -113,5 +113,8 @@ mod tests {
                 .map(|item| item.value.clone())),
             Some(6)
         );
+        // A link never frees its node by itself.
+        let mut next = link.take().unwrap().next;
+        assert_eq!(next.take().map(|item| item.value), Some(6));
     }
 }

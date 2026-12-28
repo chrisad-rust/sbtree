@@ -340,6 +340,8 @@ impl<T: Ord> Iterator for SBtreeIntoIterator<T> {
 
 #[cfg(test)]
 mod tests {
+    // Miri checks the `unsafe` code but is very slow, so the big tests use smaller sizes for it:
+    // cargo +nightly miri test
     use super::*;
     use fastrand::Rng;
     use std::vec;
@@ -549,7 +551,7 @@ mod tests {
         fn test_equality_ignores_insert_order_and_index() {
             // The insert order decides the block layout, and from about 40 values on there is an
             // index too. Neither may influence whether two trees are equal.
-            for len in 0..=300 {
+            for len in (0..=300).step_by(if cfg!(miri) { 150 } else { 1 }) {
                 let mut values: Vec<i32> = (0..len).collect();
                 let ascending = SBtree::from(values.clone());
                 let descending: SBtree<i32> = values.iter().rev().copied().collect();
@@ -570,7 +572,7 @@ mod tests {
 
             let mut rng = Rng::with_seed(1);
 
-            for _ in 0..5000 {
+            for _ in 0..if cfg!(miri) { 30 } else { 5000 } {
                 // Few distinct values, so equal sets and common prefixes come up often.
                 let lhs: Vec<i32> = (0..rng.usize(0..12)).map(|_| rng.i32(0..8)).collect();
                 let rhs: Vec<i32> = (0..rng.usize(0..12)).map(|_| rng.i32(0..8)).collect();
@@ -736,13 +738,19 @@ mod tests {
         #[test]
         fn test_random_ops_small_domain_match_model() {
             // A tight value domain forces duplicate rejection and repeated block churn.
-            assert_matches_model_under_random_ops(1..150, 120, 25);
+            let seeds = if cfg!(miri) { 1..2 } else { 1..150 };
+            assert_matches_model_under_random_ops(seeds, 120, 25);
         }
 
         #[test]
         fn test_random_ops_wide_domain_match_model() {
             // A wide domain builds many blocks and exercises deeper index layers.
-            assert_matches_model_under_random_ops(1..40, 400, 5000);
+            let (seeds, steps) = if cfg!(miri) {
+                (1..2, 150)
+            } else {
+                (1..40, 400)
+            };
+            assert_matches_model_under_random_ops(seeds, steps, 5000);
         }
 
         #[test]
@@ -751,7 +759,7 @@ mod tests {
             let mut model = std::collections::BTreeSet::new();
             let mut rng = Rng::with_seed(1);
 
-            for _ in 0..2000 {
+            for _ in 0..if cfg!(miri) { 250 } else { 2000 } {
                 let value = rng.i32(0..500);
 
                 assert_eq!(seq.insert(value).is_none(), model.insert(value));
@@ -771,7 +779,7 @@ mod tests {
             let mut model = std::collections::BTreeSet::new();
             let mut rng = Rng::with_seed(1);
 
-            for _ in 0..4000 {
+            for _ in 0..if cfg!(miri) { 300 } else { 4000 } {
                 let value = rng.i32(0..300);
 
                 if rng.u32(0..100) < 60 {
@@ -798,7 +806,7 @@ mod tests {
             let mut rng = Rng::with_seed(1);
             let mut seq = SBtree::new();
 
-            for _ in 0..600 {
+            for _ in 0..if cfg!(miri) { 150 } else { 600 } {
                 seq.insert(rng.i32(0..4000));
             }
             while seq.pop_upper_bound().is_some() {
@@ -822,9 +830,15 @@ mod tests {
         fn test_index_stays_valid_while_removing_in_random_order() {
             // During a removal the block is still in the list, so nothing new may be built from it.
             // Only a few seeds hit that case, which is why this runs many of them.
-            for seed in 0..40 {
+            let (seeds, len) = if cfg!(miri) {
+                (0..1, 150)
+            } else {
+                (0..40, 600)
+            };
+
+            for seed in seeds {
                 let mut rng = Rng::with_seed(seed);
-                let mut values: Vec<i32> = (0..600).collect();
+                let mut values: Vec<i32> = (0..len).collect();
                 let mut seq = SBtree::new();
 
                 rng.shuffle(&mut values);

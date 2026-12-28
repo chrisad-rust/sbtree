@@ -1031,7 +1031,7 @@ mod tests {
 
         #[test]
         fn test_fresh_index_counts_match_the_list() {
-            for len in 0..=300 {
+            for len in (0..=300).step_by(if cfg!(miri) { 100 } else { 1 }) {
                 let (store, index) = create_store(0..len);
                 assert_eq!(index.validate(store.head_link(), true), Ok(()), "len {len}");
             }
