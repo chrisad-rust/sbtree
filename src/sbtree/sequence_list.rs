@@ -34,7 +34,7 @@ impl<T: Ord> SequenceList<T> {
             result.push(&node.value);
             link = node.next.clone();
         }
-        return result;
+        result
     }
     pub(super) fn head_link(&self) -> &NodeLink<T> {
         &self.head
@@ -105,14 +105,12 @@ impl<T: Ord> SequenceList<T> {
         value: T,
     ) -> (Option<T>, NodeLink<T>) {
         let mut new_node = Node::from(value);
-        let new_link;
-
-        match bound {
+        let new_link = match bound {
             SequenceBound::None => {
                 debug_assert!(self.is_empty());
                 self.head = NodeLink::from(new_node);
                 self.tail = self.head.clone();
-                new_link = self.head.clone();
+                self.head.clone()
             }
             SequenceBound::Upper(mut link) => {
                 let node = link.as_mut().unwrap();
@@ -127,14 +125,14 @@ impl<T: Ord> SequenceList<T> {
                 } else {
                     self.tail = node.next.clone();
                 }
-                new_link = node.next.clone();
+                node.next.clone()
             }
             SequenceBound::UpperTail(mut link) => {
                 let node = link.as_mut().unwrap();
                 new_node.prev = link.clone();
                 node.next = NodeLink::from(new_node);
                 self.tail = node.next.clone();
-                new_link = node.next.clone();
+                node.next.clone()
             }
             SequenceBound::Equal(_) => return (Some(new_node.value), NodeLink::new()),
             SequenceBound::Lower(mut link) => {
@@ -150,18 +148,18 @@ impl<T: Ord> SequenceList<T> {
                 } else {
                     self.head = node.prev.clone();
                 }
-                new_link = node.prev.clone();
+                node.prev.clone()
             }
             SequenceBound::LowerHead(mut link) => {
                 let node = link.as_mut().unwrap();
                 new_node.next = link.clone();
                 node.prev = NodeLink::from(new_node);
                 self.head = node.prev.clone();
-                new_link = node.prev.clone();
+                node.prev.clone()
             }
         };
         self.len += 1;
-        return (None, new_link);
+        (None, new_link)
     }
     pub(super) fn remove_at_bound(&mut self, bound: SequenceBound<NodeLink<T>>) -> Option<T> {
         if let SequenceBound::Equal(mut link) = bound {
@@ -191,7 +189,7 @@ impl<T: Ord> SequenceList<T> {
             };
             return Some(node.value);
         }
-        return None;
+        None
     }
 }
 impl<T: Ord> Sequence<T> for SequenceList<T> {
@@ -235,7 +233,7 @@ impl<T: Ord> Sequence<T> for SequenceList<T> {
             }
             return Some(node.value);
         }
-        return None;
+        None
     }
     fn pop_upper_bound(&mut self) -> Option<T> {
         if let Some(mut node) = self.tail.take() {
@@ -252,7 +250,7 @@ impl<T: Ord> Sequence<T> for SequenceList<T> {
             }
             return Some(node.value);
         }
-        return None;
+        None
     }
     fn find_bound(&self, value: &T) -> SequenceBound<&T> {
         match self.find(|item| item.cmp(value)) {
@@ -313,7 +311,7 @@ impl<T: Ord> FromIterator<T> for SequenceList<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut seq = SequenceList::new();
         iter.into_iter().for_each(|item| _ = seq.insert(item));
-        return seq;
+        seq
     }
 }
 
@@ -331,7 +329,7 @@ impl<'a, T: Ord> Iterator for SequenceListIter<'a, T> {
             self.forward = node.next.clone();
             return Some(&node.value);
         }
-        return None;
+        None
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         (0, Some(self.list.len))
@@ -343,7 +341,7 @@ impl<'a, T: Ord> DoubleEndedIterator for SequenceListIter<'a, T> {
             self.backward = node.prev.clone();
             return Some(&node.value);
         }
-        return None;
+        None
     }
 }
 
@@ -359,7 +357,7 @@ impl<T> Iterator for SequenceListIntoIter<T> {
             self.node = node.next;
             return Some(node.value);
         }
-        return None;
+        None
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         (0, Some(self.len))
@@ -367,7 +365,7 @@ impl<T> Iterator for SequenceListIntoIter<T> {
 }
 impl<T> Drop for SequenceListIntoIter<T> {
     fn drop(&mut self) {
-        while let Some(_) = self.next() {}
+        for _ in self.by_ref() {}
     }
 }
 impl<T: Ord> IntoIterator for SequenceList<T> {
@@ -375,8 +373,8 @@ impl<T: Ord> IntoIterator for SequenceList<T> {
     type IntoIter = SequenceListIntoIter<T>;
 
     fn into_iter(mut self) -> Self::IntoIter {
-        let node = std::mem::replace(&mut self.head, NodeLink::new());
-        let len = std::mem::replace(&mut self.len, 0);
+        let node = std::mem::take(&mut self.head);
+        let len = std::mem::take(&mut self.len);
         self.tail = NodeLink::new();
         SequenceListIntoIter { node, len }
     }

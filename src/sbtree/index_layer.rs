@@ -119,13 +119,13 @@ impl<T> Side<T> {
 }
 impl Side<usize> {
     #[inline(always)]
-    fn to_isize(&self) -> Side<isize> {
+    fn to_isize(self) -> Side<isize> {
         self.map(|v| *v as isize)
     }
 }
 impl Side<isize> {
     #[inline(always)]
-    fn to_usize(&self) -> Side<usize> {
+    fn to_usize(self) -> Side<usize> {
         self.map(|v| *v as usize)
     }
 }
@@ -229,13 +229,11 @@ impl<T: Copy> Balance<T> {
     }
     #[inline(always)]
     fn to_left(&self) -> Side<T> {
-        self.offset
-            .left_or_else(|value| value.clone(), || self.rest.clone())
+        self.offset.left_or_else(|value| *value, || self.rest)
     }
     #[inline(always)]
     fn to_right(&self) -> Side<T> {
-        self.offset
-            .right_or_else(|value| value.clone(), || self.rest.clone())
+        self.offset.right_or_else(|value| *value, || self.rest)
     }
 }
 impl<T: Add<T, Output = T> + Copy> Balance<T> {
@@ -342,7 +340,7 @@ struct IndexLayerEntry<T: Ord> {
 }
 impl<T: Ord> IndexLayerEntry<T> {
     fn move_center(link: LinkType<T>, full_size: Side<usize>) -> Option<Self> {
-        if link.is_empty() && full_size <= 0 {
+        if link.is_empty() || full_size == 0 {
             return None;
         }
         let len_without_me = full_size.sub(1);
@@ -407,7 +405,7 @@ impl<T: Ord> IndexLayerEntry<T> {
             }
             self.link = link;
         }
-        return true;
+        true
     }
     // Applies only the change of adding or removing an entry in the store.
     fn apply_change(&mut self, change_action: &SequenceChangeAction<T>) -> Option<Side<bool>> {
@@ -419,7 +417,7 @@ impl<T: Ord> IndexLayerEntry<T> {
                             self.space.right_or_rest(|value| value.add_assign(1));
                             Some(Side::Right(true))
                         }
-                        std::cmp::Ordering::Equal => return None,
+                        std::cmp::Ordering::Equal => None,
                         std::cmp::Ordering::Greater => {
                             self.space.left_or_rest(|value| value.add_assign(1));
                             Some(Side::Left(true))
@@ -459,7 +457,7 @@ impl<T: Ord> IndexLayerEntry<T> {
                             Some(Side::Left(true))
                         }
                     },
-                    (_, _) => return None,
+                    (_, _) => None,
                 }
             }
         }
@@ -480,7 +478,7 @@ impl<T: Ord> IndexLayerEntry<T> {
         if new_balance.offset < 0 || new_balance.rest < 0 {
             let mut offset = new_balance
                 .offset
-                .map(|_| new_balance.inbalance().next_multiple_of(2usize) / 2usize);
+                .map(|_| new_balance.inbalance().div_ceil(2usize));
 
             if new_balance.offset < new_balance.rest {
                 offset = offset.invert();
@@ -493,7 +491,7 @@ impl<T: Ord> IndexLayerEntry<T> {
             moved.step_by(offset.to_isize());
         }
         self.space = new_balance.to_usize();
-        return Some(moved);
+        Some(moved)
     }
     // Rebalanced and fixed min threshold by moving the cursor.
     fn rebalance(&mut self, ignore_link: Option<&LinkType<T>>) -> Option<Balance<isize>> {
@@ -508,10 +506,10 @@ impl<T: Ord> IndexLayerEntry<T> {
             || self.space.offset < SIDE_SPACE_THRESHOLD
             || self.space.rest < SIDE_SPACE_THRESHOLD
         {
-            shift = inbalance.next_multiple_of(2usize);
+            shift = inbalance;
         }
         if shift > 0 {
-            let mut offset = self.space.offset.map(|_| shift / 2);
+            let mut offset = self.space.offset.map(|_| shift.div_ceil(2usize));
 
             if self.space.offset < self.space.rest {
                 offset = offset.invert();
@@ -523,7 +521,7 @@ impl<T: Ord> IndexLayerEntry<T> {
             self.space.step_by(offset);
             moved.step_by(offset.to_isize());
         }
-        return Some(moved);
+        Some(moved)
     }
 }
 
@@ -545,8 +543,8 @@ impl RebalanceEntry {
     ) -> Option<Self> {
         if apply_change.take() || tree_change != 0 || prev_tree_change != 0 {
             Some(RebalanceEntry {
-                index: index,
-                apply_change: apply_change,
+                index,
+                apply_change,
                 apply_left_tree_change: Balance::new(
                     prev_tree_change.to_left(),
                     tree_change.to_left().take(),
@@ -581,9 +579,8 @@ impl<T: Ord> IndexLayer<T> {
             indices: Vec::with_capacity(2),
             layer: 1,
         };
-        let Some((left, right)) = root.get_childs() else {
-            return None;
-        };
+        let (left, right) = root.get_childs()?;
+
         index.indices.push(left);
         index.indices.push(right);
         Some(index)
@@ -623,14 +620,14 @@ impl<T: Ord> IndexLayer<T> {
         }
         self.indices.clear();
 
-        for i in 0..prev_layer.indices.len() {
-            let Some((left_entry, right_entry)) = prev_layer.indices[i].get_childs() else {
+        for entry in prev_layer.indices.iter() {
+            let Some((left_entry, right_entry)) = entry.get_childs() else {
                 return false;
             };
             self.indices.push(left_entry);
             self.indices.push(right_entry);
         }
-        return true;
+        true
     }
     #[must_use]
     fn rebalance<'a>(
@@ -643,9 +640,7 @@ impl<T: Ord> IndexLayer<T> {
         for prev_entry in prev_layer_result {
             let left_child_index = prev_entry.index * 2;
             let right_child_index = left_child_index + 1;
-            let Some(childs) = self.indices.get_mut(left_child_index..=right_child_index) else {
-                return None;
-            };
+            let childs = self.indices.get_mut(left_child_index..=right_child_index)?;
             let (left_apply_change, right_apply_change) = match prev_entry.apply_change {
                 Side::Left(true) => (childs[0].apply_change(change_action)?, Side::Left(false)),
                 Side::Right(true) => (Side::Right(false), childs[1].apply_change(change_action)?),
@@ -653,20 +648,16 @@ impl<T: Ord> IndexLayer<T> {
             };
             let ignore_link = change_action.to_ignore_link();
             let mut left_tree_change = match prev_entry.apply_left_tree_change != 0 {
-                true => childs[0].apply_tree_change(
-                    prev_entry.apply_left_tree_change.clone(),
-                    ignore_link.clone(),
-                )?,
+                true => childs[0]
+                    .apply_tree_change(prev_entry.apply_left_tree_change.clone(), ignore_link)?,
                 false => Balance::default(),
             };
             let mut right_tree_change = match prev_entry.apply_right_tree_change != 0 {
-                true => childs[1].apply_tree_change(
-                    prev_entry.apply_right_tree_change.clone(),
-                    ignore_link.clone(),
-                )?,
+                true => childs[1]
+                    .apply_tree_change(prev_entry.apply_right_tree_change.clone(), ignore_link)?,
                 false => Balance::default(),
             };
-            left_tree_change += childs[0].rebalance(ignore_link.clone())?;
+            left_tree_change += childs[0].rebalance(ignore_link)?;
             right_tree_change += childs[1].rebalance(ignore_link)?;
 
             if let Some(left_entry) = RebalanceEntry::from_data(
@@ -686,7 +677,7 @@ impl<T: Ord> IndexLayer<T> {
                 my_result.push(right_entry);
             }
         }
-        return Some(my_result);
+        Some(my_result)
     }
 }
 
@@ -703,7 +694,7 @@ impl<T: Ord> LayeredIndex<T> {
         }
     }
     pub fn from_head(head: LinkType<T>, len: usize) -> Self {
-        if head.is_empty() || len <= 0 {
+        if head.is_empty() || len == 0 {
             return Self::new();
         }
         let Some(root) = IndexLayerEntry::move_center(head.clone(), Side::Right(len)) else {
@@ -719,15 +710,13 @@ impl<T: Ord> LayeredIndex<T> {
                 layers.push(layer);
             }
         }
-        return Self {
+        Self {
             root: Some(root),
             layers,
-        };
+        }
     }
     pub fn find_bound(&self, value: &T) -> Option<IndexNodeBound<T>> {
-        let Some(root) = self.root.as_ref() else {
-            return None;
-        };
+        let root = self.root.as_ref()?;
         let mut found = IndexNodeBound::from_raw(0, root.get_bound(value));
 
         if found.is_none() {
@@ -742,7 +731,7 @@ impl<T: Ord> LayeredIndex<T> {
             }
             found = next_found;
         }
-        return Some(found);
+        Some(found)
     }
     pub fn rebalance(
         &mut self,
@@ -750,7 +739,7 @@ impl<T: Ord> LayeredIndex<T> {
         change_action: &SequenceChangeAction<T>,
         len: usize,
     ) {
-        if head.is_empty() || len <= 0 {
+        if head.is_empty() || len == 0 {
             self.root = None;
             self.layers.clear();
             return;

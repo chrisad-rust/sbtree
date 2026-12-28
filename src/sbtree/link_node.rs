@@ -69,7 +69,7 @@ impl<T> NodeLink<T> {
 impl<T> Clone for NodeLink<T> {
     fn clone(&self) -> Self {
         Self {
-            link: self.link.clone(),
+            link: self.link,
             _invariant: PhantomData,
         }
     }

@@ -60,13 +60,13 @@ impl<T: Eq> Eq for SequenceBound<T> {}
 impl<T: PartialEq> PartialEq for SequenceBound<T> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::None, Self::None) => return true,
+            (Self::None, Self::None) => true,
             (Self::Equal(lhs), Self::Equal(rhs))
             | (Self::Upper(lhs), Self::Upper(rhs))
             | (Self::UpperTail(lhs), Self::UpperTail(rhs))
             | (Self::Lower(lhs), Self::Lower(rhs))
             | (Self::LowerHead(lhs), Self::LowerHead(rhs)) => lhs.eq(rhs),
-            (_, _) => return false,
+            (_, _) => false,
         }
     }
 }

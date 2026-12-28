@@ -48,7 +48,7 @@ impl<T: Ord> SequenceBlock<T> {
         }
         self.len = half_size;
 
-        return upper;
+        upper
     }
 
     #[inline(always)]
@@ -119,7 +119,7 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
             }
         }
         self.len += 1;
-        return None;
+        None
     }
     fn remove(&mut self, value: &T) -> Option<T> {
         if self.is_empty() {
@@ -143,7 +143,7 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
             self.len = last;
             return Some(hold_value);
         }
-        return None;
+        None
     }
     fn pop_lower_bound(&mut self) -> Option<T> {
         if self.is_empty() {
@@ -158,7 +158,7 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
             std::mem::replace(&mut self.values[last], MaybeUninit::uninit()).assume_init()
         };
         self.len = last;
-        return Some(hold_value);
+        Some(hold_value)
     }
     fn pop_upper_bound(&mut self) -> Option<T> {
         if self.is_empty() {
@@ -169,7 +169,7 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
             std::mem::replace(&mut self.values[last], MaybeUninit::uninit()).assume_init()
         };
         self.len = last;
-        return Some(hold_value);
+        Some(hold_value)
     }
     fn find_bound(&self, value: &T) -> SequenceBound<&T> {
         if self.is_empty() {
@@ -242,7 +242,7 @@ impl<T: Ord> FromIterator<T> for SequenceBlock<T> {
         let mut block = Self::new();
 
         iter.into_iter().for_each(|item| _ = block.insert(item));
-        return block;
+        block
     }
 }
 
@@ -260,7 +260,7 @@ impl<T> Iterator for SequenceBlockIntoIter<T> {
             self.index += 1;
             return Some(unsafe { value.assume_init() });
         }
-        return None;
+        None
     }
 }
 impl<T> Drop for SequenceBlockIntoIter<T> {

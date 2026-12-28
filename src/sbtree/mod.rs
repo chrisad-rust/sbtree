@@ -164,7 +164,7 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
             );
         }
         self.len += 1;
-        return None;
+        None
     }
 
     fn remove(&mut self, value: &T) -> Option<T> {
@@ -173,7 +173,7 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
             index_bounds
                 .map(|item| item.bound)
                 .unwrap_or(SequenceBound::None),
-            |item| item.find_bound(&value).to_cmp_value(),
+            |item| item.find_bound(value).to_cmp_value(),
         );
         let SequenceBound::Equal(mut link) = data_bound else {
             return None;
@@ -195,7 +195,7 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
         if removed.is_some() {
             self.len -= 1;
         }
-        return removed;
+        removed
     }
 
     fn pop_lower_bound(&mut self) -> Option<T> {
@@ -224,7 +224,7 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
         if removed.is_some() {
             self.len -= 1;
         }
-        return removed;
+        removed
     }
 
     fn pop_upper_bound(&mut self) -> Option<T> {
@@ -253,7 +253,7 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
         if removed.is_some() {
             self.len -= 1;
         }
-        return removed;
+        removed
     }
 
     fn find_bound(&self, value: &T) -> SequenceBound<&T> {
@@ -268,6 +268,11 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
             .value()
             .and_then(|item| item.as_ref())
             .map_or(SequenceBound::None, |item| item.value.find_bound(value))
+    }
+}
+impl<T: Ord> Default for SBtree<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 impl<T: Ord> Eq for SBtree<T> {}
@@ -295,7 +300,7 @@ impl<T: Ord> FromIterator<T> for SBtree<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut seq = Self::new();
         iter.into_iter().for_each(|item| _ = seq.insert(item));
-        return seq;
+        seq
     }
 }
 impl<T: Ord> IntoIterator for SBtree<T> {
@@ -321,11 +326,7 @@ impl<T: Ord> Iterator for SBtreeIntoIterator<T> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if self.data_entry.is_none() {
-                self.data_entry = self.data.next().map(|item| item.into_iter());
-
-                if self.data_entry.is_none() {
-                    return None;
-                }
+                self.data_entry = Some(self.data.next()?.into_iter());
             }
             match self.data_entry.as_mut().and_then(|item| item.next()) {
                 Some(value) => return Some(value),
