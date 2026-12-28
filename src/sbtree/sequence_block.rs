@@ -20,6 +20,12 @@ impl<T: Ord> SequenceBlock<T> {
         self.len == BLOCK_SIZE
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = &'_ T> {
+        self.values[0..self.len]
+            .iter()
+            .map(|item| unsafe { item.assume_init_ref() })
+    }
+
     pub fn to_vec(&self) -> Vec<&'_ T> {
         self.values.get(0..self.len).map_or(Vec::new(), |item| {
             item.iter()
@@ -208,30 +214,17 @@ impl<T: Debug + Ord> Debug for SequenceBlock<T> {
 impl<T: Ord> Eq for SequenceBlock<T> {}
 impl<T: Ord> PartialEq for SequenceBlock<T> {
     fn eq(&self, other: &Self) -> bool {
-        if self.len.ne(&other.len) {
-            return false;
-        }
-        for i in 0..self.len {
-            let is_ne = unsafe {
-                self.values[i]
-                    .assume_init_ref()
-                    .ne(other.values[i].assume_init_ref())
-            };
-            if is_ne {
-                return false;
-            }
-        }
-        return true;
+        self.len == other.len && self.iter().eq(other.iter())
     }
 }
 impl<T: Ord> Ord for SequenceBlock<T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.compare(other)
+        self.iter().cmp(other.iter())
     }
 }
 impl<T: Ord> PartialOrd for SequenceBlock<T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.compare(other))
+        Some(self.cmp(other))
     }
 }
 
@@ -404,7 +397,7 @@ mod tests {
             assert_eq!(
                 SequenceBlock::<i32>::from(vec![1, 3])
                     .cmp(&SequenceBlock::<i32>::from(vec![1, 2, 3])),
-                std::cmp::Ordering::Equal
+                std::cmp::Ordering::Greater
             );
             assert_eq!(
                 SequenceBlock::<i32>::from(vec![5, 15])

@@ -9,7 +9,7 @@ use sequence::{Sequence, SequenceBound};
 use sequence_block::SequenceBlock;
 use sequence_list::{SequenceList, SequenceListIntoIter};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct SBtree<T: Ord> {
     data: SequenceList<SequenceBlock<T>>,
     index: LayeredIndex<T>,
@@ -23,6 +23,9 @@ impl<T: Ord> SBtree<T> {
             index: LayeredIndex::new(),
             len: 0,
         }
+    }
+    fn iter(&self) -> impl Iterator<Item = &'_ T> {
+        self.data.iter().flat_map(|block| block.iter())
     }
 }
 impl<T: Ord> Sequence<T> for SBtree<T> {
@@ -189,7 +192,6 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
         } else {
             link.as_mut().and_then(|item| item.value.remove(value))
         };
-        // `Equal` means "inside this block's range", so the value may still be absent.
         if removed.is_some() {
             self.len -= 1;
         }
@@ -197,8 +199,6 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
     }
 
     fn pop_lower_bound(&mut self) -> Option<T> {
-        // The index locates the block by comparing its values, so it has to be told while the
-        // block still holds its last one.
         let remove_block = self
             .data
             .lower_bound()
@@ -228,8 +228,6 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
     }
 
     fn pop_upper_bound(&mut self) -> Option<T> {
-        // The index locates the block by comparing its values, so it has to be told while the
-        // block still holds its last one.
         let remove_block = self
             .data
             .upper_bound()
@@ -272,14 +270,20 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
             .map_or(SequenceBound::None, |item| item.value.find_bound(value))
     }
 }
+impl<T: Ord> Eq for SBtree<T> {}
+impl<T: Ord> PartialEq for SBtree<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.iter().eq(other.iter())
+    }
+}
 impl<T: Ord> Ord for SBtree<T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.compare(other)
+        self.iter().cmp(other.iter())
     }
 }
 impl<T: Ord> PartialOrd for SBtree<T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.compare(other))
+        Some(self.cmp(other))
     }
 }
 impl<T: Ord> From<Vec<T>> for SBtree<T> {
@@ -541,6 +545,44 @@ mod tests {
         }
 
         #[test]
+        fn test_equality_ignores_insert_order_and_index() {
+            // The insert order decides the block layout, and from about 40 values on there is an
+            // index too. Neither may influence whether two trees are equal.
+            for len in 0..=300 {
+                let mut values: Vec<i32> = (0..len).collect();
+                let ascending = SBtree::from(values.clone());
+                let descending: SBtree<i32> = values.iter().rev().copied().collect();
+
+                Rng::with_seed(len as u64).shuffle(&mut values);
+                let shuffled = SBtree::from(values);
+
+                for other in [&descending, &shuffled] {
+                    assert!(ascending == *other, "len {len}");
+                    assert!(ascending.cmp(other).is_eq(), "len {len}");
+                }
+            }
+        }
+
+        #[test]
+        fn test_compare_is_lexicographic_like_btreeset() {
+            use std::collections::BTreeSet;
+
+            let mut rng = Rng::with_seed(1);
+
+            for _ in 0..5000 {
+                // Few distinct values, so equal sets and common prefixes come up often.
+                let lhs: Vec<i32> = (0..rng.usize(0..12)).map(|_| rng.i32(0..8)).collect();
+                let rhs: Vec<i32> = (0..rng.usize(0..12)).map(|_| rng.i32(0..8)).collect();
+                let lhs_model: BTreeSet<i32> = lhs.iter().copied().collect();
+                let rhs_model: BTreeSet<i32> = rhs.iter().copied().collect();
+                let (lhs, rhs) = (SBtree::from(lhs), SBtree::from(rhs));
+
+                assert_eq!(lhs.cmp(&rhs), lhs_model.cmp(&rhs_model), "{lhs:?} {rhs:?}");
+                assert_eq!(lhs == rhs, lhs_model == rhs_model, "{lhs:?} {rhs:?}");
+            }
+        }
+
+        #[test]
         fn test_compare() {
             assert_ne!(
                 SBtree::<i32>::from(vec![1, 2, 3]),
@@ -556,7 +598,7 @@ mod tests {
             );
             assert_eq!(
                 SBtree::<i32>::from(vec![1, 3]).cmp(&SBtree::<i32>::from(vec![1, 2, 3])),
-                std::cmp::Ordering::Equal
+                std::cmp::Ordering::Greater
             );
             assert_eq!(
                 SBtree::<i32>::from(vec![5, 15]).cmp(&SBtree::<i32>::from(vec![0, 10])),

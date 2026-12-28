@@ -88,29 +88,4 @@ pub trait Sequence<T: Ord>: Eq + IntoIterator<Item = T> {
     fn pop_upper_bound(&mut self) -> Option<T>;
 
     fn find_bound(&self, value: &T) -> SequenceBound<&T>;
-
-    fn compare(&self, other: &Self) -> std::cmp::Ordering {
-        if self.is_empty() && other.is_empty() {
-            return std::cmp::Ordering::Equal;
-        }
-        if self.len() == other.len() && self.eq(other) {
-            return std::cmp::Ordering::Equal;
-        }
-        let lower_cmp = self.lower_bound().cmp(&other.lower_bound());
-        let upper_cmp = self.upper_bound().cmp(&other.upper_bound());
-
-        match (lower_cmp, upper_cmp) {
-            (std::cmp::Ordering::Less, std::cmp::Ordering::Less)
-            | (std::cmp::Ordering::Less, std::cmp::Ordering::Equal)
-            | (std::cmp::Ordering::Greater, std::cmp::Ordering::Less)
-            | (std::cmp::Ordering::Equal, std::cmp::Ordering::Less) => std::cmp::Ordering::Less,
-            (std::cmp::Ordering::Equal, std::cmp::Ordering::Greater)
-            | (std::cmp::Ordering::Greater, std::cmp::Ordering::Equal)
-            | (std::cmp::Ordering::Greater, std::cmp::Ordering::Greater)
-            | (std::cmp::Ordering::Less, std::cmp::Ordering::Greater) => {
-                std::cmp::Ordering::Greater
-            }
-            (std::cmp::Ordering::Equal, std::cmp::Ordering::Equal) => std::cmp::Ordering::Equal,
-        }
-    }
 }

@@ -19,7 +19,7 @@ impl<T: Ord> SequenceList<T> {
             len: 0,
         }
     }
-    pub fn iter(&mut self) -> SequenceListIter<'_, T> {
+    pub fn iter(&self) -> SequenceListIter<'_, T> {
         SequenceListIter {
             forward: self.head.clone(),
             backward: self.tail.clone(),
@@ -283,40 +283,17 @@ impl<T: Ord + Debug> Debug for SequenceList<T> {
 impl<T: Ord> Eq for SequenceList<T> {}
 impl<T: Ord> PartialEq for SequenceList<T> {
     fn eq(&self, other: &Self) -> bool {
-        if self.len.ne(&other.len) {
-            return false;
-        }
-        if self.lower_bound().ne(&other.lower_bound())
-            || self.upper_bound().ne(&other.upper_bound())
-        {
-            return false;
-        }
-        let mut lhs = self.head.clone();
-        let mut rhs = other.head.clone();
-
-        while let Some(lhs_node) = lhs.as_ref() {
-            match rhs.as_ref() {
-                Some(rhs_node) => {
-                    if lhs_node.value.ne(&rhs_node.value) {
-                        return false;
-                    }
-                    lhs = lhs_node.next.clone();
-                    rhs = rhs_node.next.clone();
-                }
-                None => return false,
-            };
-        }
-        return true;
+        self.len == other.len && self.iter().eq(other.iter())
     }
 }
 impl<T: Ord> Ord for SequenceList<T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.compare(other)
+        self.iter().cmp(other.iter())
     }
 }
 impl<T: Ord> PartialOrd for SequenceList<T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.compare(other))
+        Some(self.cmp(other))
     }
 }
 impl<T: Ord> Drop for SequenceList<T> {
@@ -341,7 +318,7 @@ impl<T: Ord> FromIterator<T> for SequenceList<T> {
 }
 
 pub struct SequenceListIter<'a, T: Ord> {
-    list: &'a mut SequenceList<T>,
+    list: &'a SequenceList<T>,
     forward: NodeLink<T>,
     backward: NodeLink<T>,
 }
@@ -531,7 +508,7 @@ mod tests {
             assert_eq!(
                 SequenceList::<i32>::from(vec![1, 3])
                     .cmp(&SequenceList::<i32>::from(vec![1, 2, 3])),
-                std::cmp::Ordering::Equal
+                std::cmp::Ordering::Greater
             );
             assert_eq!(
                 SequenceList::<i32>::from(vec![5, 15]).cmp(&SequenceList::<i32>::from(vec![0, 10])),
