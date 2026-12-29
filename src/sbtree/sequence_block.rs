@@ -27,11 +27,7 @@ impl<T: Ord> SequenceBlock<T> {
     }
 
     pub fn to_vec(&self) -> Vec<&'_ T> {
-        self.values.get(0..self.len).map_or(Vec::new(), |item| {
-            item.iter()
-                .map(|item| unsafe { item.assume_init_ref() })
-                .collect()
-        })
+        self.iter().collect()
     }
 
     /// Moves the upper half of this block into a new block, leaving the lower half behind.
@@ -261,6 +257,9 @@ impl<T> Iterator for SequenceBlockIntoIter<T> {
             return Some(unsafe { value.assume_init() });
         }
         None
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.len))
     }
 }
 impl<T> Drop for SequenceBlockIntoIter<T> {

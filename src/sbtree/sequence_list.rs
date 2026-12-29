@@ -27,14 +27,7 @@ impl<T: Ord> SequenceList<T> {
         }
     }
     pub fn to_vec(&self) -> Vec<&'_ T> {
-        let mut result = Vec::with_capacity(self.len);
-        let mut link = self.head.clone();
-
-        while let Some(node) = link.as_ref() {
-            result.push(&node.value);
-            link = node.next.clone();
-        }
-        result
+        self.iter().collect()
     }
     pub(super) fn head_link(&self) -> &NodeLink<T> {
         &self.head
