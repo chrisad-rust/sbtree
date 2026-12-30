@@ -27,6 +27,14 @@ impl<T: Ord> SequenceList<T> {
             _list: PhantomData,
         }
     }
+    pub fn iter_mut(&mut self) -> SequenceListIterMut<'_, T> {
+        SequenceListIterMut {
+            forward: self.head.clone(),
+            backward: self.tail.clone(),
+            len: self.len,
+            _list: PhantomData,
+        }
+    }
     pub fn to_vec(&self) -> Vec<&'_ T> {
         self.iter().collect()
     }
@@ -347,6 +355,42 @@ impl<'a, T: Ord> DoubleEndedIterator for SequenceListIter<'a, T> {
         self.backward = node.prev.clone();
         self.len -= 1;
         Some(&node.value)
+    }
+}
+
+pub struct SequenceListIterMut<'a, T: Ord> {
+    forward: NodeLink<T>,
+    backward: NodeLink<T>,
+    // Nodes left between both ends, so each node is handed out only once.
+    len: usize,
+    _list: PhantomData<&'a mut SequenceList<T>>,
+}
+
+impl<'a, T: Ord> Iterator for SequenceListIterMut<'a, T> {
+    type Item = &'a mut T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.len == 0 {
+            return None;
+        }
+        let node = self.forward.as_mut()?;
+        self.forward = node.next.clone();
+        self.len -= 1;
+        Some(&mut node.value)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len, Some(self.len))
+    }
+}
+impl<'a, T: Ord> DoubleEndedIterator for SequenceListIterMut<'a, T> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.len == 0 {
+            return None;
+        }
+        let node = self.backward.as_mut()?;
+        self.backward = node.prev.clone();
+        self.len -= 1;
+        Some(&mut node.value)
     }
 }
 

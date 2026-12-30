@@ -79,11 +79,11 @@ pub trait Sequence<T>: Eq + IntoIterator<Item = T> {
     fn is_empty(&self) -> bool;
 
     fn lower_bound(&self) -> Option<&'_ T>;
-
     fn upper_bound(&self) -> Option<&'_ T>;
 
     /// Returns the value again if it could not be inserted, e.g. because it already exists.
     fn insert(&mut self, value: T) -> Option<T>;
+
     fn remove(&mut self, value: &Self::KeyType) -> Option<T> {
         self.remove_by(|item| item.cmp(value))
     }

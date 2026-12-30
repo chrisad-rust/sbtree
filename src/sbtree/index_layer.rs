@@ -696,9 +696,6 @@ impl<T: Ord> LayeredIndex<T> {
             layers: Vec::with_capacity(2),
         }
     }
-    pub fn find_bound(&self, value: &T) -> Option<IndexNodeBound<T>> {
-        self.find_bound_by(|item| item.cmp(value))
-    }
     pub fn find_bound_by<CompareFn>(&self, cmp: CompareFn) -> Option<IndexNodeBound<T>>
     where
         CompareFn: Fn(&T) -> std::cmp::Ordering,
@@ -790,6 +787,9 @@ impl<T: Ord> LayeredIndex<T> {
 
 #[cfg(test)]
 impl<T: Ord> LayeredIndex<T> {
+    pub(super) fn find_bound(&self, value: &T) -> Option<IndexNodeBound<T>> {
+        self.find_bound_by(|item| item.cmp(value))
+    }
     pub(super) fn from_head(head: LinkType<T>, len: usize) -> Self {
         if head.is_empty() || len == 0 {
             return Self::new();

@@ -26,6 +26,12 @@ impl<T: Ord> SequenceBlock<T> {
         }
     }
 
+    pub fn iter_mut(&mut self) -> SequenceBlockIterMut<'_, T> {
+        SequenceBlockIterMut {
+            values: self.values[0..self.len].iter_mut(),
+        }
+    }
+
     pub fn to_vec(&self) -> Vec<&'_ T> {
         self.iter().collect()
     }
@@ -52,6 +58,15 @@ impl<T: Ord> SequenceBlock<T> {
         CompareFn: Fn(&T) -> std::cmp::Ordering,
     {
         self.values[0..self.len].binary_search_by(|item| cmp(unsafe { item.assume_init_ref() }))
+    }
+
+    /// The caller must not change the order of the value.
+    pub fn get_mut_by<CompareFn>(&mut self, cmp: CompareFn) -> Option<&mut T>
+    where
+        CompareFn: Fn(&T) -> std::cmp::Ordering,
+    {
+        let index = self.search_by(cmp).ok()?;
+        Some(unsafe { self.values[index].assume_init_mut() })
     }
 
     #[inline(always)]
@@ -248,6 +263,29 @@ impl<'a, T> DoubleEndedIterator for SequenceBlockIter<'a, T> {
         self.values
             .next_back()
             .map(|item| unsafe { item.assume_init_ref() })
+    }
+}
+
+pub struct SequenceBlockIterMut<'a, T> {
+    values: std::slice::IterMut<'a, MaybeUninit<T>>,
+}
+impl<'a, T> Iterator for SequenceBlockIterMut<'a, T> {
+    type Item = &'a mut T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.values
+            .next()
+            .map(|item| unsafe { item.assume_init_mut() })
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.values.size_hint()
+    }
+}
+impl<'a, T> DoubleEndedIterator for SequenceBlockIterMut<'a, T> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.values
+            .next_back()
+            .map(|item| unsafe { item.assume_init_mut() })
     }
 }
 
