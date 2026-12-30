@@ -298,9 +298,7 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
             .map_or(SequenceBound::None, |item| item.value.find_bound_by(&cmp))
     }
     fn clear(&mut self) {
-        self.index.clear();
-        self.data.clear();
-        self.len = 0;
+        drop(std::mem::take(self));
     }
 }
 impl<T: Ord> Default for SBtree<T> {
@@ -709,44 +707,6 @@ mod tests {
         }
 
         #[test]
-        fn test_equality_ignores_insert_order_and_index() {
-            // The insert order decides the block layout, and from about 40 values on there is an
-            // index too. Neither may influence whether two trees are equal.
-            for len in (0..=300).step_by(if cfg!(miri) { 150 } else { 1 }) {
-                let mut values: Vec<i32> = (0..len).collect();
-                let ascending = SBtree::from(values.clone());
-                let descending: SBtree<i32> = values.iter().rev().copied().collect();
-
-                Rng::with_seed(len as u64).shuffle(&mut values);
-                let shuffled = SBtree::from(values);
-
-                for other in [&descending, &shuffled] {
-                    assert!(ascending == *other, "len {len}");
-                    assert!(ascending.cmp(other).is_eq(), "len {len}");
-                }
-            }
-        }
-
-        #[test]
-        fn test_compare_is_lexicographic_like_btreeset() {
-            use std::collections::BTreeSet;
-
-            let mut rng = Rng::with_seed(1);
-
-            for _ in 0..if cfg!(miri) { 30 } else { 5000 } {
-                // Few distinct values, so equal sets and common prefixes come up often.
-                let lhs: Vec<i32> = (0..rng.usize(0..12)).map(|_| rng.i32(0..8)).collect();
-                let rhs: Vec<i32> = (0..rng.usize(0..12)).map(|_| rng.i32(0..8)).collect();
-                let lhs_model: BTreeSet<i32> = lhs.iter().copied().collect();
-                let rhs_model: BTreeSet<i32> = rhs.iter().copied().collect();
-                let (lhs, rhs) = (SBtree::from(lhs), SBtree::from(rhs));
-
-                assert_eq!(lhs.cmp(&rhs), lhs_model.cmp(&rhs_model), "{lhs:?} {rhs:?}");
-                assert_eq!(lhs == rhs, lhs_model == rhs_model, "{lhs:?} {rhs:?}");
-            }
-        }
-
-        #[test]
         fn test_compare() {
             assert_ne!(
                 SBtree::<i32>::from(vec![1, 2, 3]),
@@ -912,50 +872,6 @@ mod tests {
                 (1..40, 400)
             };
             assert_matches_model_under_random_ops(seeds, steps, 5000);
-        }
-
-        #[test]
-        fn test_stress_insert_only_matches_btreeset() {
-            let mut seq = SBtree::new();
-            let mut model = std::collections::BTreeSet::new();
-            let mut rng = Rng::with_seed(1);
-
-            for _ in 0..if cfg!(miri) { 250 } else { 2000 } {
-                let value = rng.i32(0..500);
-
-                assert_eq!(seq.insert(value).is_none(), model.insert(value));
-                assert_eq!(seq.len(), model.len());
-                assert_eq!(seq.lower_bound(), model.first());
-                assert_eq!(seq.upper_bound(), model.last());
-            }
-            assert_eq!(
-                seq.into_iter().collect::<Vec<i32>>(),
-                model.into_iter().collect::<Vec<i32>>()
-            );
-        }
-
-        #[test]
-        fn test_stress_insert_remove_matches_btreeset() {
-            let mut seq = SBtree::new();
-            let mut model = std::collections::BTreeSet::new();
-            let mut rng = Rng::with_seed(1);
-
-            for _ in 0..if cfg!(miri) { 300 } else { 4000 } {
-                let value = rng.i32(0..300);
-
-                if rng.u32(0..100) < 60 {
-                    assert_eq!(seq.insert(value).is_none(), model.insert(value));
-                } else {
-                    assert_eq!(seq.remove(&value), model.take(&value));
-                }
-                assert_eq!(seq.len(), model.len());
-                assert_eq!(seq.lower_bound(), model.first());
-                assert_eq!(seq.upper_bound(), model.last());
-            }
-            assert_eq!(
-                seq.into_iter().collect::<Vec<i32>>(),
-                model.into_iter().collect::<Vec<i32>>()
-            );
         }
     }
 

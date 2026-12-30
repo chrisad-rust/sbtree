@@ -182,7 +182,15 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
         }
     }
     fn clear(&mut self) {
-        while self.pop_upper_bound().is_some() {}
+        // Drops the rest if the drop of a value panics.
+        struct Guard<'a, T: Ord>(&'a mut SequenceBlock<T>);
+        impl<T: Ord> Drop for Guard<'_, T> {
+            fn drop(&mut self) {
+                while self.0.pop_upper_bound().is_some() {}
+            }
+        }
+        let guard = Guard(self);
+        while guard.0.pop_upper_bound().is_some() {}
     }
 }
 impl<T: Ord> Drop for SequenceBlock<T> {
@@ -502,7 +510,11 @@ mod tests {
 
     mod drop {
         use super::*;
-        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        use std::{
+            cell::Cell,
+            panic::{AssertUnwindSafe, catch_unwind},
+            sync::atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        };
 
         static DROPS: AtomicUsize = AtomicUsize::new(0);
 
@@ -547,6 +559,32 @@ mod tests {
 
             drop(iter);
             assert_eq!(std::rc::Rc::strong_count(&alive), 1);
+        }
+
+        #[test]
+        fn test_clear_drops_the_rest_after_a_panicking_drop() {
+            thread_local!(static DROPS: Cell<u32> = const { Cell::new(0) });
+
+            #[derive(PartialEq, Eq, PartialOrd, Ord)]
+            struct Bomb(u32);
+            impl Drop for Bomb {
+                fn drop(&mut self) {
+                    DROPS.set(DROPS.get() + 1);
+                    if self.0 == 3 {
+                        panic!("drop of 3 failed");
+                    }
+                }
+            }
+            let mut seq = SequenceBlock::new();
+
+            for value in 0..6 {
+                assert!(seq.insert(Bomb(value)).is_none());
+            }
+            assert!(catch_unwind(AssertUnwindSafe(|| seq.clear())).is_err());
+            assert_eq!((DROPS.get(), seq.len(), seq.is_empty()), (6, 0, true));
+
+            assert!(seq.insert(Bomb(1)).is_none());
+            assert_eq!(seq.len(), 1);
         }
     }
 }
