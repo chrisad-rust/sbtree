@@ -20,10 +20,10 @@ impl<T: Ord> SequenceBlock<T> {
         self.len == BLOCK_SIZE
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &'_ T> {
-        self.values[0..self.len]
-            .iter()
-            .map(|item| unsafe { item.assume_init_ref() })
+    pub fn iter(&self) -> SequenceBlockIter<'_, T> {
+        SequenceBlockIter {
+            values: self.values[0..self.len].iter(),
+        }
     }
 
     pub fn to_vec(&self) -> Vec<&'_ T> {
@@ -47,12 +47,21 @@ impl<T: Ord> SequenceBlock<T> {
         upper
     }
 
+    fn search_by<CompareFn>(&self, cmp: CompareFn) -> Result<usize, usize>
+    where
+        CompareFn: Fn(&T) -> std::cmp::Ordering,
+    {
+        self.values[0..self.len].binary_search_by(|item| cmp(unsafe { item.assume_init_ref() }))
+    }
+
     #[inline(always)]
     fn last_index(&self) -> usize {
         self.len - 1
     }
 }
 impl<T: Ord> Sequence<T> for SequenceBlock<T> {
+    type KeyType = T;
+
     fn len(&self) -> usize {
         self.len
     }
@@ -65,23 +74,11 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
         }
         unsafe { Some(self.values[0].assume_init_ref()) }
     }
-    fn lower_bound_mut(&mut self) -> Option<&'_ mut T> {
-        if self.is_empty() {
-            return None;
-        }
-        unsafe { Some(self.values[0].assume_init_mut()) }
-    }
     fn upper_bound(&self) -> Option<&'_ T> {
         if self.is_empty() {
             return None;
         }
         unsafe { Some(self.values[self.last_index()].assume_init_ref()) }
-    }
-    fn upper_bound_mut(&mut self) -> Option<&'_ mut T> {
-        if self.is_empty() {
-            return None;
-        }
-        unsafe { Some(self.values[self.last_index()].assume_init_mut()) }
     }
     fn insert(&mut self, value: T) -> Option<T> {
         if self.is_full() {
@@ -117,29 +114,14 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
         self.len += 1;
         None
     }
-    fn remove(&mut self, value: &T) -> Option<T> {
-        if self.is_empty() {
-            return None;
-        }
-        let last = self.last_index();
-        let mut start_swap = false;
+    fn remove_by<CompareFn>(&mut self, cmp: CompareFn) -> Option<T>
+    where
+        CompareFn: Fn(&Self::KeyType) -> std::cmp::Ordering,
+    {
+        let index = self.search_by(cmp).ok()?;
 
-        for i in 0..last {
-            if !start_swap {
-                start_swap = unsafe { self.values[i].assume_init_ref().eq(value) };
-            }
-            if start_swap {
-                self.values.swap(i, i + 1);
-            }
-        }
-        if start_swap || unsafe { self.values[last].assume_init_ref().eq(value) } {
-            let hold_value = unsafe {
-                std::mem::replace(&mut self.values[last], MaybeUninit::uninit()).assume_init()
-            };
-            self.len = last;
-            return Some(hold_value);
-        }
-        None
+        self.values[index..self.len].rotate_left(1);
+        self.pop_upper_bound()
     }
     fn pop_lower_bound(&mut self) -> Option<T> {
         if self.is_empty() {
@@ -167,26 +149,30 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
         self.len = last;
         Some(hold_value)
     }
-    fn find_bound(&self, value: &T) -> SequenceBound<&T> {
+    fn find_bound_by<CompareFn>(&self, cmp: CompareFn) -> SequenceBound<&T>
+    where
+        CompareFn: Fn(&Self::KeyType) -> std::cmp::Ordering,
+    {
         if self.is_empty() {
             return SequenceBound::None;
         }
         let stored = |index: usize| unsafe { self.values[index].assume_init_ref() };
-        let found = self.values[0..self.len]
-            .binary_search_by(|item| unsafe { item.assume_init_ref() }.cmp(value));
 
         // Without a match, `index` is the position of the first greater value.
-        match found {
+        match self.search_by(cmp) {
             Ok(index) => SequenceBound::Equal(stored(index)),
             Err(0) => SequenceBound::LowerHead(stored(0)),
             Err(index) if index == self.len => SequenceBound::UpperTail(stored(self.last_index())),
             Err(index) => SequenceBound::Lower(stored(index)),
         }
     }
+    fn clear(&mut self) {
+        while self.pop_upper_bound().is_some() {}
+    }
 }
 impl<T: Ord> Drop for SequenceBlock<T> {
     fn drop(&mut self) {
-        while self.pop_upper_bound().is_some() {}
+        self.clear();
     }
 }
 impl<T: Debug + Ord> Debug for SequenceBlock<T> {
@@ -242,6 +228,29 @@ impl<T: Ord> FromIterator<T> for SequenceBlock<T> {
     }
 }
 
+pub struct SequenceBlockIter<'a, T> {
+    values: std::slice::Iter<'a, MaybeUninit<T>>,
+}
+impl<'a, T> Iterator for SequenceBlockIter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.values
+            .next()
+            .map(|item| unsafe { item.assume_init_ref() })
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.values.size_hint()
+    }
+}
+impl<'a, T> DoubleEndedIterator for SequenceBlockIter<'a, T> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.values
+            .next_back()
+            .map(|item| unsafe { item.assume_init_ref() })
+    }
+}
+
 pub struct SequenceBlockIntoIter<T> {
     values: Box<[MaybeUninit<T>]>,
     index: usize,
@@ -259,9 +268,11 @@ impl<T> Iterator for SequenceBlockIntoIter<T> {
         None
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some(self.len))
+        let bound = self.len.saturating_sub(self.index);
+        (bound, Some(bound))
     }
 }
+
 impl<T> Drop for SequenceBlockIntoIter<T> {
     fn drop(&mut self) {
         while self.next().is_some() {}

@@ -71,21 +71,49 @@ impl<T: PartialEq> PartialEq for SequenceBound<T> {
     }
 }
 
-pub trait Sequence<T: Ord>: Eq + IntoIterator<Item = T> {
+/// A sorted sequence without duplicates.
+pub trait Sequence<T>: Eq + IntoIterator<Item = T> {
+    type KeyType: Ord;
+
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool;
 
     fn lower_bound(&self) -> Option<&'_ T>;
-    fn lower_bound_mut(&mut self) -> Option<&'_ mut T>;
 
     fn upper_bound(&self) -> Option<&'_ T>;
-    fn upper_bound_mut(&mut self) -> Option<&'_ mut T>;
 
+    /// Returns the value again if it could not be inserted, e.g. because it already exists.
     fn insert(&mut self, value: T) -> Option<T>;
-    fn remove(&mut self, value: &T) -> Option<T>;
+    fn remove(&mut self, value: &Self::KeyType) -> Option<T> {
+        self.remove_by(|item| item.cmp(value))
+    }
+    /// Like `remove`, `cmp` tells how a stored value compares to the searched one.
+    fn remove_by<CompareFn>(&mut self, cmp: CompareFn) -> Option<T>
+    where
+        CompareFn: Fn(&Self::KeyType) -> std::cmp::Ordering;
 
     fn pop_lower_bound(&mut self) -> Option<T>;
     fn pop_upper_bound(&mut self) -> Option<T>;
 
-    fn find_bound(&self, value: &T) -> SequenceBound<&T>;
+    fn find_bound(&self, value: &Self::KeyType) -> SequenceBound<&T> {
+        self.find_bound_by(|item| item.cmp(value))
+    }
+    /// Like `find_bound`, `cmp` tells how a stored value compares to the searched one.
+    fn find_bound_by<CompareFn>(&self, cmp: CompareFn) -> SequenceBound<&T>
+    where
+        CompareFn: Fn(&Self::KeyType) -> std::cmp::Ordering;
+
+    fn clear(&mut self);
+}
+
+/// Get's a view of the data structure as a non mutal sequence.
+pub trait AsSequence<T> {
+    type SeqType: Sequence<T>;
+
+    fn as_seq(&self) -> &'_ Self::SeqType;
+}
+
+/// Get's a view of the data structure as a mutal sequence.
+pub trait AsSequenceMut<T>: AsSequence<T> {
+    fn as_seq_mut(&mut self) -> &'_ mut Self::SeqType;
 }

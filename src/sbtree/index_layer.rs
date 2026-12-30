@@ -221,13 +221,6 @@ impl<T> Balance<T> {
 }
 impl<T: Copy> Balance<T> {
     #[inline(always)]
-    fn balanced(offset: Side<T>) -> Self {
-        Self {
-            offset,
-            rest: *offset.value(),
-        }
-    }
-    #[inline(always)]
     fn to_left(&self) -> Side<T> {
         self.offset.left_or_else(|value| *value, || self.rest)
     }
@@ -359,11 +352,14 @@ impl<T: Ord> IndexLayerEntry<T> {
     fn len(&self) -> usize {
         self.space.sum() + 1
     }
-    fn get_bound(&self, value: &T) -> SequenceBound<LinkType<T>> {
+    fn get_bound_by<CompareFn>(&self, cmp: CompareFn) -> SequenceBound<LinkType<T>>
+    where
+        CompareFn: Fn(&T) -> std::cmp::Ordering,
+    {
         let Some(node) = self.link.as_ref() else {
             return SequenceBound::None;
         };
-        match node.value.find_bound(value) {
+        match node.value.find_bound_by(cmp) {
             SequenceBound::None => SequenceBound::None,
             SequenceBound::Equal(_) => SequenceBound::Equal(self.link.clone()),
             SequenceBound::Lower(_) | SequenceBound::LowerHead(_) => {
@@ -603,13 +599,20 @@ impl<T: Ord> IndexLayer<T> {
     fn spaces(&self) -> usize {
         self.indices.capacity() * 2usize
     }
-    fn find_bound(&self, prev_bound: &IndexNodeBound<T>, value: &T) -> IndexNodeBound<T> {
+    fn find_bound_by<CompareFn>(
+        &self,
+        prev_bound: &IndexNodeBound<T>,
+        cmp: CompareFn,
+    ) -> IndexNodeBound<T>
+    where
+        CompareFn: Fn(&T) -> std::cmp::Ordering,
+    {
         let index = match &prev_bound.bound {
             SequenceBound::None | SequenceBound::Equal(_) => return IndexNodeBound::new(),
             SequenceBound::Upper(_) | SequenceBound::UpperTail(_) => (prev_bound.index * 2) + 1,
             SequenceBound::Lower(_) | SequenceBound::LowerHead(_) => prev_bound.index * 2,
         };
-        IndexNodeBound::from_raw(index, self.indices[index].get_bound(value))
+        IndexNodeBound::from_raw(index, self.indices[index].get_bound_by(cmp))
     }
     #[must_use]
     fn balance_by_previous_layer(&mut self, prev_layer: &IndexLayer<T>, len: usize) -> bool {
@@ -693,38 +696,22 @@ impl<T: Ord> LayeredIndex<T> {
             layers: Vec::with_capacity(2),
         }
     }
-    pub fn from_head(head: LinkType<T>, len: usize) -> Self {
-        if head.is_empty() || len == 0 {
-            return Self::new();
-        }
-        let Some(root) = IndexLayerEntry::move_center(head.clone(), Side::Right(len)) else {
-            return Self::new();
-        };
-        let layer_count = len.div(ENTRY_THRESHOLD).next_power_of_two().isqrt();
-        let mut layers = Vec::with_capacity(layer_count);
-
-        if let Some(first_layer) = IndexLayer::first_layer(&root, len) {
-            layers.push(first_layer);
-
-            while let Some(layer) = IndexLayer::next_layer(layers.last().unwrap(), len) {
-                layers.push(layer);
-            }
-        }
-        Self {
-            root: Some(root),
-            layers,
-        }
-    }
     pub fn find_bound(&self, value: &T) -> Option<IndexNodeBound<T>> {
+        self.find_bound_by(|item| item.cmp(value))
+    }
+    pub fn find_bound_by<CompareFn>(&self, cmp: CompareFn) -> Option<IndexNodeBound<T>>
+    where
+        CompareFn: Fn(&T) -> std::cmp::Ordering,
+    {
         let root = self.root.as_ref()?;
-        let mut found = IndexNodeBound::from_raw(0, root.get_bound(value));
+        let mut found = IndexNodeBound::from_raw(0, root.get_bound_by(&cmp));
 
         if found.is_none() {
             return None;
         }
 
         for layer in self.layers.iter() {
-            let next_found = layer.find_bound(&found, value);
+            let next_found = layer.find_bound_by(&found, &cmp);
 
             if next_found.is_none() {
                 break;
@@ -748,13 +735,11 @@ impl<T: Ord> LayeredIndex<T> {
             let mut prev_layer_result = RebalanceVec::new();
 
             let Some(apply_change) = root.apply_change(change_action) else {
-                self.root = None;
-                self.layers.clear();
+                self.clear();
                 return;
             };
             let Some(rebalance) = root.rebalance(change_action.to_ignore_link()) else {
-                self.root = None;
-                self.layers.clear();
+                self.clear();
                 return;
             };
             if true.eq(apply_change.value()) || rebalance != 0 {
@@ -797,10 +782,36 @@ impl<T: Ord> LayeredIndex<T> {
             None => self.root = IndexLayerEntry::move_center(head.clone(), Side::Right(len)),
         };
     }
+    pub fn clear(&mut self) {
+        self.root = None;
+        self.layers.clear();
+    }
 }
 
 #[cfg(test)]
 impl<T: Ord> LayeredIndex<T> {
+    pub(super) fn from_head(head: LinkType<T>, len: usize) -> Self {
+        if head.is_empty() || len == 0 {
+            return Self::new();
+        }
+        let Some(root) = IndexLayerEntry::move_center(head.clone(), Side::Right(len)) else {
+            return Self::new();
+        };
+        let layer_count = len.div(ENTRY_THRESHOLD).next_power_of_two().isqrt();
+        let mut layers = Vec::with_capacity(layer_count);
+
+        if let Some(first_layer) = IndexLayer::first_layer(&root, len) {
+            layers.push(first_layer);
+
+            while let Some(layer) = IndexLayer::next_layer(layers.last().unwrap(), len) {
+                layers.push(layer);
+            }
+        }
+        Self {
+            root: Some(root),
+            layers,
+        }
+    }
     /// Checks every index link against the real list. Links are compared by address only and
     /// never dereferenced, so a link to a freed block is reported instead of being read.
     pub(super) fn validate(&self, head: &LinkType<T>, check_spaces: bool) -> Result<(), String> {

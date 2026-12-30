@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::{fmt::Debug, marker::PhantomData};
 
 use super::{
     link_node::{Node, NodeLink},
@@ -23,7 +23,8 @@ impl<T: Ord> SequenceList<T> {
         SequenceListIter {
             forward: self.head.clone(),
             backward: self.tail.clone(),
-            list: self,
+            len: self.len,
+            _list: PhantomData,
         }
     }
     pub fn to_vec(&self) -> Vec<&'_ T> {
@@ -186,6 +187,8 @@ impl<T: Ord> SequenceList<T> {
     }
 }
 impl<T: Ord> Sequence<T> for SequenceList<T> {
+    type KeyType = T;
+
     fn len(&self) -> usize {
         self.len
     }
@@ -195,21 +198,18 @@ impl<T: Ord> Sequence<T> for SequenceList<T> {
     fn lower_bound(&self) -> Option<&'_ T> {
         self.head.as_ref().map(|item| &item.value)
     }
-    fn lower_bound_mut(&mut self) -> Option<&'_ mut T> {
-        self.head.as_mut().map(|item| &mut item.value)
-    }
     fn upper_bound(&self) -> Option<&'_ T> {
         self.tail.as_ref().map(|item| &item.value)
-    }
-    fn upper_bound_mut(&mut self) -> Option<&'_ mut T> {
-        self.tail.as_mut().map(|item| &mut item.value)
     }
     fn insert(&mut self, value: T) -> Option<T> {
         self.insert_at_bound(self.find(|item| item.cmp(&value)), value)
             .0
     }
-    fn remove(&mut self, value: &T) -> Option<T> {
-        self.remove_at_bound(self.find(|item| item.cmp(value)))
+    fn remove_by<CompareFn>(&mut self, cmp: CompareFn) -> Option<T>
+    where
+        CompareFn: Fn(&Self::KeyType) -> std::cmp::Ordering,
+    {
+        self.remove_at_bound(self.find(cmp))
     }
     fn pop_lower_bound(&mut self) -> Option<T> {
         if let Some(mut node) = self.head.take() {
@@ -245,8 +245,11 @@ impl<T: Ord> Sequence<T> for SequenceList<T> {
         }
         None
     }
-    fn find_bound(&self, value: &T) -> SequenceBound<&T> {
-        match self.find(|item| item.cmp(value)) {
+    fn find_bound_by<CompareFn>(&self, cmp: CompareFn) -> SequenceBound<&T>
+    where
+        CompareFn: Fn(&Self::KeyType) -> std::cmp::Ordering,
+    {
+        match self.find(cmp) {
             SequenceBound::None => SequenceBound::None,
             SequenceBound::Equal(item) => item.as_ref().map_or(SequenceBound::None, |item| {
                 SequenceBound::Equal(&item.value)
@@ -264,6 +267,12 @@ impl<T: Ord> Sequence<T> for SequenceList<T> {
                 SequenceBound::LowerHead(&item.value)
             }),
         }
+    }
+    fn clear(&mut self) {
+        while self.pop_lower_bound().is_some() {}
+        self.head = NodeLink::new();
+        self.tail = NodeLink::new();
+        self.len = 0;
     }
 }
 impl<T: Ord + Debug> Debug for SequenceList<T> {
@@ -289,10 +298,7 @@ impl<T: Ord> PartialOrd for SequenceList<T> {
 }
 impl<T: Ord> Drop for SequenceList<T> {
     fn drop(&mut self) {
-        while self.pop_lower_bound().is_some() {}
-        self.head = NodeLink::new();
-        self.tail = NodeLink::new();
-        self.len = 0;
+        self.clear();
     }
 }
 impl<T: Ord> From<Vec<T>> for SequenceList<T> {
@@ -309,32 +315,38 @@ impl<T: Ord> FromIterator<T> for SequenceList<T> {
 }
 
 pub struct SequenceListIter<'a, T: Ord> {
-    list: &'a SequenceList<T>,
     forward: NodeLink<T>,
     backward: NodeLink<T>,
+    // Nodes left between both ends, they must not cross.
+    len: usize,
+    _list: PhantomData<&'a SequenceList<T>>,
 }
 
 impl<'a, T: Ord> Iterator for SequenceListIter<'a, T> {
     type Item = &'a T;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(node) = self.forward.as_ref() {
-            self.forward = node.next.clone();
-            return Some(&node.value);
+        if self.len == 0 {
+            return None;
         }
-        None
+        let node = self.forward.as_ref()?;
+        self.forward = node.next.clone();
+        self.len -= 1;
+        Some(&node.value)
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some(self.list.len))
+        (self.len, Some(self.len))
     }
 }
 impl<'a, T: Ord> DoubleEndedIterator for SequenceListIter<'a, T> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        if let Some(node) = self.backward.as_ref() {
-            self.backward = node.prev.clone();
-            return Some(&node.value);
+        if self.len == 0 {
+            return None;
         }
-        None
+        let node = self.backward.as_ref()?;
+        self.backward = node.prev.clone();
+        self.len -= 1;
+        Some(&node.value)
     }
 }
 
@@ -346,14 +358,18 @@ impl<T> Iterator for SequenceListIntoIter<T> {
     type Item = T;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.len == 0 {
+            return None;
+        }
         if let Some(node) = self.node.take() {
             self.node = node.next;
+            self.len -= 1;
             return Some(node.value);
         }
         None
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, Some(self.len))
+        (self.len, Some(self.len))
     }
 }
 impl<T> Drop for SequenceListIntoIter<T> {
@@ -377,6 +393,30 @@ impl<T: Ord> IntoIterator for SequenceList<T> {
 mod tests {
     use super::*;
     use std::vec;
+
+    mod iter {
+        use super::*;
+
+        #[test]
+        fn test_both_ends_stop_when_they_meet() {
+            for len in 0..=5 {
+                let list: SequenceList<i32> = (0..len).collect();
+
+                // `front` values are taken from the front, the rest from the back.
+                for front in 0..=len {
+                    let mut iter = list.iter();
+
+                    for value in 0..front {
+                        assert_eq!(iter.next(), Some(&value));
+                    }
+                    for value in (front..len).rev() {
+                        assert_eq!(iter.next_back(), Some(&value));
+                    }
+                    assert_eq!((iter.next(), iter.next_back()), (None, None));
+                }
+            }
+        }
+    }
 
     mod insert {
         use super::*;

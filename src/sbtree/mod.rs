@@ -5,9 +5,9 @@ mod sequence_block;
 mod sequence_list;
 
 use index_layer::{LayeredIndex, SequenceChangeAction};
-use sequence::{Sequence, SequenceBound};
-use sequence_block::SequenceBlock;
-use sequence_list::{SequenceList, SequenceListIntoIter};
+pub use sequence::{AsSequence, AsSequenceMut, Sequence, SequenceBound};
+use sequence_block::{SequenceBlock, SequenceBlockIter};
+use sequence_list::{SequenceList, SequenceListIntoIter, SequenceListIter};
 
 #[derive(Debug)]
 pub struct SBtree<T: Ord> {
@@ -24,11 +24,21 @@ impl<T: Ord> SBtree<T> {
             len: 0,
         }
     }
-    fn iter(&self) -> impl Iterator<Item = &'_ T> {
-        self.data.iter().flat_map(|block| block.iter())
+    pub fn iter(&self) -> SBtreeIter<'_, T> {
+        SBtreeIter {
+            data: self.data.iter(),
+            front: None,
+            back: None,
+            len: self.len,
+        }
     }
 }
+// SAFETY: The tree owns all its nodes, the links never leave it and `&self` never changes a node.
+unsafe impl<T: Ord + Send> Send for SBtree<T> {}
+unsafe impl<T: Ord + Sync> Sync for SBtree<T> {}
 impl<T: Ord> Sequence<T> for SBtree<T> {
+    type KeyType = T;
+
     fn len(&self) -> usize {
         self.len
     }
@@ -38,18 +48,8 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
     fn lower_bound(&self) -> Option<&'_ T> {
         self.data.lower_bound().and_then(|item| item.lower_bound())
     }
-    fn lower_bound_mut(&mut self) -> Option<&'_ mut T> {
-        self.data
-            .lower_bound_mut()
-            .and_then(|item| item.lower_bound_mut())
-    }
     fn upper_bound(&self) -> Option<&'_ T> {
         self.data.upper_bound().and_then(|item| item.upper_bound())
-    }
-    fn upper_bound_mut(&mut self) -> Option<&'_ mut T> {
-        self.data
-            .upper_bound_mut()
-            .and_then(|item| item.upper_bound_mut())
     }
     fn insert(&mut self, value: T) -> Option<T> {
         if self.is_empty() {
@@ -167,13 +167,16 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
         None
     }
 
-    fn remove(&mut self, value: &T) -> Option<T> {
-        let index_bounds = self.index.find_bound(value);
+    fn remove_by<CompareFn>(&mut self, cmp: CompareFn) -> Option<T>
+    where
+        CompareFn: Fn(&T) -> std::cmp::Ordering,
+    {
+        let index_bounds = self.index.find_bound_by(&cmp);
         let data_bound = self.data.find_from_bound(
             index_bounds
                 .map(|item| item.bound)
                 .unwrap_or(SequenceBound::None),
-            |item| item.find_bound(value).to_cmp_value(),
+            |item| item.find_bound_by(&cmp).to_cmp_value(),
         );
         let SequenceBound::Equal(mut link) = data_bound else {
             return None;
@@ -188,9 +191,9 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
             );
             self.data
                 .remove_at_bound(SequenceBound::Equal(link))
-                .and_then(|mut item| item.remove(value))
+                .and_then(|mut item| item.remove_by(&cmp))
         } else {
-            link.as_mut().and_then(|item| item.value.remove(value))
+            link.as_mut().and_then(|item| item.value.remove_by(&cmp))
         };
         if removed.is_some() {
             self.len -= 1;
@@ -218,8 +221,10 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
                 .and_then(|mut block| block.pop_lower_bound()),
             false => self
                 .data
-                .lower_bound_mut()
-                .and_then(|block| block.pop_lower_bound()),
+                .head_link()
+                .clone()
+                .as_mut()
+                .and_then(|node| node.value.pop_lower_bound()),
         };
         if removed.is_some() {
             self.len -= 1;
@@ -247,8 +252,10 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
                 .and_then(|mut block| block.pop_upper_bound()),
             false => self
                 .data
-                .upper_bound_mut()
-                .and_then(|block| block.pop_upper_bound()),
+                .tail_link()
+                .clone()
+                .as_mut()
+                .and_then(|node| node.value.pop_upper_bound()),
         };
         if removed.is_some() {
             self.len -= 1;
@@ -256,18 +263,26 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
         removed
     }
 
-    fn find_bound(&self, value: &T) -> SequenceBound<&T> {
-        let index_bounds = self.index.find_bound(value);
+    fn find_bound_by<CompareFn>(&self, cmp: CompareFn) -> SequenceBound<&T>
+    where
+        CompareFn: Fn(&T) -> std::cmp::Ordering,
+    {
+        let index_bounds = self.index.find_bound_by(&cmp);
         let data_bound = self.data.find_from_bound(
             index_bounds
                 .map(|item| item.bound)
                 .unwrap_or(SequenceBound::None),
-            |item| item.find_bound(value).to_cmp_value(),
+            |item| item.find_bound_by(&cmp).to_cmp_value(),
         );
         data_bound
             .value()
             .and_then(|item| item.as_ref())
-            .map_or(SequenceBound::None, |item| item.value.find_bound(value))
+            .map_or(SequenceBound::None, |item| item.value.find_bound_by(&cmp))
+    }
+    fn clear(&mut self) {
+        self.data.clear();
+        self.index.clear();
+        self.len = 0;
     }
 }
 impl<T: Ord> Default for SBtree<T> {
@@ -311,32 +326,104 @@ impl<T: Ord> IntoIterator for SBtree<T> {
         Self::IntoIter {
             data: self.data.into_iter(),
             data_entry: None,
+            len: self.len,
         }
     }
 }
 
+pub struct SBtreeIter<'a, T: Ord> {
+    data: SequenceListIter<'a, SequenceBlock<T>>,
+    front: Option<SequenceBlockIter<'a, T>>,
+    back: Option<SequenceBlockIter<'a, T>>,
+    len: usize,
+}
+// SAFETY: The iterator only hands out `&T` and borrows the tree.
+unsafe impl<T: Ord + Sync> Send for SBtreeIter<'_, T> {}
+unsafe impl<T: Ord + Sync> Sync for SBtreeIter<'_, T> {}
+
+impl<'a, T: Ord> Iterator for SBtreeIter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.len == 0 {
+            return None;
+        }
+        let value = loop {
+            if let Some(value) = self.front.as_mut().and_then(|item| item.next()) {
+                break value;
+            }
+            match self.data.next() {
+                Some(block) => self.front = Some(block.iter()),
+                // No block left, the last values are in the block of the other end.
+                None => break self.back.as_mut()?.next()?,
+            }
+        };
+        self.len -= 1;
+        Some(value)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len, Some(self.len))
+    }
+}
+impl<'a, T: Ord> DoubleEndedIterator for SBtreeIter<'a, T> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.len == 0 {
+            return None;
+        }
+        let value = loop {
+            if let Some(value) = self.back.as_mut().and_then(|item| item.next_back()) {
+                break value;
+            }
+            match self.data.next_back() {
+                Some(block) => self.back = Some(block.iter()),
+                // No block left, the last values are in the block of the other end.
+                None => break self.front.as_mut()?.next_back()?,
+            }
+        };
+        self.len -= 1;
+        Some(value)
+    }
+}
+impl<T: Ord> ExactSizeIterator for SBtreeIter<'_, T> {}
+impl<T: Ord> std::iter::FusedIterator for SBtreeIter<'_, T> {}
+
 pub struct SBtreeIntoIterator<T: Ord> {
     data: SequenceListIntoIter<SequenceBlock<T>>,
     data_entry: Option<<SequenceBlock<T> as IntoIterator>::IntoIter>,
+    len: usize,
 }
+// SAFETY: The iterator owns all nodes that are left.
+unsafe impl<T: Ord + Send> Send for SBtreeIntoIterator<T> {}
+unsafe impl<T: Ord + Sync> Sync for SBtreeIntoIterator<T> {}
 
 impl<T: Ord> Iterator for SBtreeIntoIterator<T> {
     type Item = T;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if self.len == 0 {
+            return None;
+        }
         loop {
             if self.data_entry.is_none() {
                 self.data_entry = Some(self.data.next()?.into_iter());
             }
             match self.data_entry.as_mut().and_then(|item| item.next()) {
-                Some(value) => return Some(value),
+                Some(value) => {
+                    self.len -= 1;
+                    return Some(value);
+                }
                 None => {
                     self.data_entry = None;
                 }
             }
         }
     }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len, Some(self.len))
+    }
 }
+impl<T: Ord> ExactSizeIterator for SBtreeIntoIterator<T> {}
+impl<T: Ord> std::iter::FusedIterator for SBtreeIntoIterator<T> {}
 
 #[cfg(test)]
 mod tests {
