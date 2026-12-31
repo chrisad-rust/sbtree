@@ -1,11 +1,12 @@
 use super::sequence::{Sequence, SequenceAlignment, SequenceBound, SequenceBoundMut};
 use std::{fmt::Debug, marker::PhantomData, mem::MaybeUninit, ops::Div};
 
+/// Size of the blocks in the list of the tree.
 pub(super) const BLOCK_SIZE: usize = 32;
 
 macro_rules! bound_impl {
     ($mode:ty) => {
-        impl<'a, T: Ord> SequenceBlockBound<'a, $mode> {
+        impl<'a, T: Ord, const SIZE: usize> SequenceBlockBound<'a, $mode> {
             pub(super) fn new(seq: $mode, index: Result<usize, usize>) -> Self {
                 Self {
                     seq,
@@ -24,8 +25,8 @@ macro_rules! bound_impl {
                 }
             }
         }
-        impl<'a, T: Ord> SequenceBound<T> for SequenceBlockBound<'a, $mode> {
-            type SeqType = SequenceBlock<T>;
+        impl<'a, T: Ord, const SIZE: usize> SequenceBound<T> for SequenceBlockBound<'a, $mode> {
+            type SeqType = SequenceBlock<T, SIZE>;
 
             fn align(&self) -> SequenceAlignment {
                 if self.seq.is_empty() {
@@ -69,10 +70,10 @@ pub struct SequenceBlockBound<'a, Seq> {
     _lifetime: PhantomData<&'a Seq>,
 }
 
-bound_impl!(&'a SequenceBlock<T>);
-bound_impl!(&'a mut SequenceBlock<T>);
+bound_impl!(&'a SequenceBlock<T, SIZE>);
+bound_impl!(&'a mut SequenceBlock<T, SIZE>);
 
-impl<'a, T: Ord> SequenceBlockBound<'a, &'a SequenceBlock<T>> {
+impl<'a, T: Ord, const SIZE: usize> SequenceBlockBound<'a, &'a SequenceBlock<T, SIZE>> {
     /// Like `as_ref`, but the value can outlive the bound.
     pub(super) fn to_ref(&self) -> Option<&'a T> {
         let index = self.value_index()?;
@@ -80,14 +81,16 @@ impl<'a, T: Ord> SequenceBlockBound<'a, &'a SequenceBlock<T>> {
         Some(value)
     }
 }
-impl<'a, T: Ord> SequenceBlockBound<'a, &'a mut SequenceBlock<T>> {
+impl<'a, T: Ord, const SIZE: usize> SequenceBlockBound<'a, &'a mut SequenceBlock<T, SIZE>> {
     pub(super) fn as_mut(&mut self) -> Option<&mut T> {
         let index = self.value_index()?;
         let value = unsafe { self.seq.values[index].assume_init_mut() };
         Some(value)
     }
 }
-impl<'a, T: Ord> SequenceBoundMut<T> for SequenceBlockBound<'a, &'a mut SequenceBlock<T>> {
+impl<'a, T: Ord, const SIZE: usize> SequenceBoundMut<T>
+    for SequenceBlockBound<'a, &'a mut SequenceBlock<T, SIZE>>
+{
     fn insert(&mut self, value: T) -> Option<T> {
         if self.seq.is_full() {
             return Some(value);
@@ -128,21 +131,21 @@ impl<'a, T: Ord> SequenceBoundMut<T> for SequenceBlockBound<'a, &'a mut Sequence
     }
 }
 
-pub struct SequenceBlock<T: Ord> {
-    values: [MaybeUninit<T>; BLOCK_SIZE],
+pub struct SequenceBlock<T: Ord, const SIZE: usize = BLOCK_SIZE> {
+    values: [MaybeUninit<T>; SIZE],
     len: usize,
 }
 
-impl<T: Ord> SequenceBlock<T> {
+impl<T: Ord, const SIZE: usize> SequenceBlock<T, SIZE> {
     pub fn new() -> Self {
         Self {
-            values: [const { MaybeUninit::uninit() }; BLOCK_SIZE],
+            values: [const { MaybeUninit::uninit() }; SIZE],
             len: 0,
         }
     }
 
     pub fn is_full(&self) -> bool {
-        self.len == BLOCK_SIZE
+        self.len == SIZE
     }
 
     pub fn iter(&self) -> SequenceBlockIter<'_, T> {
@@ -254,14 +257,14 @@ impl<T: Ord> SequenceBlock<T> {
         self.len - 1
     }
 }
-impl<T: Ord> Sequence<T> for SequenceBlock<T> {
+impl<T: Ord, const SIZE: usize> Sequence<T> for SequenceBlock<T, SIZE> {
     type KeyType = T;
     type BoundType<'a>
-        = SequenceBlockBound<'a, &'a SequenceBlock<T>>
+        = SequenceBlockBound<'a, &'a SequenceBlock<T, SIZE>>
     where
         T: 'a;
     type BoundMutType<'a>
-        = SequenceBlockBound<'a, &'a mut SequenceBlock<T>>
+        = SequenceBlockBound<'a, &'a mut SequenceBlock<T, SIZE>>
     where
         T: 'a;
 
@@ -374,8 +377,8 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
     }
     fn clear(&mut self) {
         // Drops the rest if the drop of a value panics.
-        struct Guard<'a, T: Ord>(&'a mut SequenceBlock<T>);
-        impl<T: Ord> Drop for Guard<'_, T> {
+        struct Guard<'a, T: Ord, const SIZE: usize>(&'a mut SequenceBlock<T, SIZE>);
+        impl<T: Ord, const SIZE: usize> Drop for Guard<'_, T, SIZE> {
             fn drop(&mut self) {
                 while self.0.pop_upper_bound().is_some() {}
             }
@@ -384,59 +387,56 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
         while guard.0.pop_upper_bound().is_some() {}
     }
 }
-impl<T: Ord> Drop for SequenceBlock<T> {
+impl<T: Ord, const SIZE: usize> Drop for SequenceBlock<T, SIZE> {
     fn drop(&mut self) {
         self.clear();
     }
 }
-impl<T: Debug + Ord> Debug for SequenceBlock<T> {
+impl<T: Debug + Ord, const SIZE: usize> Debug for SequenceBlock<T, SIZE> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:?}", self.to_vec())
     }
 }
-impl<T: Ord> Eq for SequenceBlock<T> {}
-impl<T: Ord> PartialEq for SequenceBlock<T> {
+impl<T: Ord, const SIZE: usize> Eq for SequenceBlock<T, SIZE> {}
+impl<T: Ord, const SIZE: usize> PartialEq for SequenceBlock<T, SIZE> {
     fn eq(&self, other: &Self) -> bool {
         self.len == other.len && self.iter().eq(other.iter())
     }
 }
-impl<T: Ord> Ord for SequenceBlock<T> {
+impl<T: Ord, const SIZE: usize> Ord for SequenceBlock<T, SIZE> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.iter().cmp(other.iter())
     }
 }
-impl<T: Ord> PartialOrd for SequenceBlock<T> {
+impl<T: Ord, const SIZE: usize> PartialOrd for SequenceBlock<T, SIZE> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl<T: Ord> From<[T; BLOCK_SIZE]> for SequenceBlock<T> {
-    fn from(value: [T; BLOCK_SIZE]) -> Self {
+impl<T: Ord, const SIZE: usize> From<[T; SIZE]> for SequenceBlock<T, SIZE> {
+    fn from(value: [T; SIZE]) -> Self {
         value.into_iter().collect()
     }
 }
-impl<T: Ord> From<Vec<T>> for SequenceBlock<T> {
+impl<T: Ord, const SIZE: usize> From<Vec<T>> for SequenceBlock<T, SIZE> {
     fn from(value: Vec<T>) -> Self {
         value.into_iter().collect()
     }
 }
-impl<T: Ord> IntoIterator for SequenceBlock<T> {
+impl<T: Ord, const SIZE: usize> IntoIterator for SequenceBlock<T, SIZE> {
     type Item = T;
-    type IntoIter = SequenceBlockIntoIter<T>;
+    type IntoIter = SequenceBlockIntoIter<T, SIZE>;
 
     fn into_iter(mut self) -> Self::IntoIter {
         SequenceBlockIntoIter {
-            values: std::mem::replace(
-                &mut self.values,
-                [const { MaybeUninit::uninit() }; BLOCK_SIZE],
-            ),
+            values: std::mem::replace(&mut self.values, [const { MaybeUninit::uninit() }; SIZE]),
             len: std::mem::replace(&mut self.len, 0),
             index: 0,
         }
     }
 }
-impl<T: Ord> FromIterator<T> for SequenceBlock<T> {
+impl<T: Ord, const SIZE: usize> FromIterator<T> for SequenceBlock<T, SIZE> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut block = Self::new();
 
@@ -491,12 +491,12 @@ impl<'a, T> DoubleEndedIterator for SequenceBlockIterMut<'a, T> {
     }
 }
 
-pub struct SequenceBlockIntoIter<T> {
-    values: [MaybeUninit<T>; BLOCK_SIZE],
+pub struct SequenceBlockIntoIter<T, const SIZE: usize = BLOCK_SIZE> {
+    values: [MaybeUninit<T>; SIZE],
     index: usize,
     len: usize,
 }
-impl<T> Iterator for SequenceBlockIntoIter<T> {
+impl<T, const SIZE: usize> Iterator for SequenceBlockIntoIter<T, SIZE> {
     type Item = T;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -513,7 +513,7 @@ impl<T> Iterator for SequenceBlockIntoIter<T> {
     }
 }
 
-impl<T> Drop for SequenceBlockIntoIter<T> {
+impl<T, const SIZE: usize> Drop for SequenceBlockIntoIter<T, SIZE> {
     fn drop(&mut self) {
         while self.next().is_some() {}
     }
@@ -646,6 +646,27 @@ mod tests {
         }
 
         #[test]
+        fn test_other_size() {
+            let mut lower: SequenceBlock<i32, 11> = (0..20).collect();
+
+            assert!(lower.is_full());
+            assert_eq!(lower.insert(20).err(), Some(20));
+
+            // The value in the middle is the first of the upper half.
+            let mut upper = lower.split_off_upper();
+            assert_eq!(upper.lower_bound_mut().pop(), Some(5));
+            assert!(lower.iter().eq(&[0, 1, 2, 3, 4]));
+            assert!(upper.iter().eq(&[6, 7, 8, 9, 10]));
+
+            lower.insert_at(5, 5);
+            for value in upper {
+                lower.insert_at(lower.len(), value);
+            }
+            assert!(lower.is_full());
+            assert!(lower.into_iter().eq(0..11));
+        }
+
+        #[test]
         fn test_insert_at_bound_stops_if_full() {
             let mut block: SequenceBlock<usize> = (1..BLOCK_SIZE).collect();
             let mut bound = block.lower_bound_mut();
@@ -724,7 +745,7 @@ mod tests {
 
         #[test]
         fn test_split_off_upper_divides_a_full_block() {
-            let mut lower = SequenceBlock::from(vec![14, 20, 25, 28, 29, 30]);
+            let mut lower = SequenceBlock::<_>::from(vec![14, 20, 25, 28, 29, 30]);
             let upper = lower.split_off_upper();
 
             assert_eq!(lower.to_vec(), vec![&14, &20, &25]);
@@ -735,7 +756,7 @@ mod tests {
 
         #[test]
         fn test_split_off_upper_keeps_the_extra_element_low_when_odd() {
-            let mut lower = SequenceBlock::from(vec![1, 2, 3, 4, 5]);
+            let mut lower = SequenceBlock::<_>::from(vec![1, 2, 3, 4, 5]);
             let upper = lower.split_off_upper();
 
             assert_eq!(lower.to_vec(), vec![&1, &2]);
@@ -744,7 +765,7 @@ mod tests {
 
         #[test]
         fn test_split_off_upper_moves_values_without_dropping_them() {
-            let mut lower = SequenceBlock::from(vec![
+            let mut lower = SequenceBlock::<_>::from(vec![
                 String::from("a"),
                 String::from("b"),
                 String::from("c"),
@@ -781,7 +802,7 @@ mod tests {
             DROPS.store(0, AtomicOrdering::SeqCst);
 
             let collected: Vec<Tracked> =
-                SequenceBlock::from(vec![Tracked(1), Tracked(2), Tracked(3)])
+                SequenceBlock::<_>::from(vec![Tracked(1), Tracked(2), Tracked(3)])
                     .into_iter()
                     .collect();
 
@@ -801,7 +822,7 @@ mod tests {
             // Every value holds a clone of `alive`, so its count shows how many values still exist.
             let alive = std::rc::Rc::new(());
             let values: Vec<_> = (0..5).map(|i| (i, alive.clone())).collect();
-            let mut iter = SequenceBlock::from(values).into_iter();
+            let mut iter = SequenceBlock::<_>::from(values).into_iter();
 
             assert_eq!(iter.next().map(|item| item.0), Some(0));
             assert_eq!(std::rc::Rc::strong_count(&alive), 5);
@@ -824,7 +845,7 @@ mod tests {
                     }
                 }
             }
-            let mut seq = SequenceBlock::new();
+            let mut seq = SequenceBlock::<_>::new();
 
             for value in 0..6 {
                 assert!(seq.insert(Bomb(value)).is_ok());
