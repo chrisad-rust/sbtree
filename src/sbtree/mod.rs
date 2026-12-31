@@ -58,13 +58,25 @@ impl<T: Ord> SBtree<T> {
     where
         CompareFn: Fn(&T) -> std::cmp::Ordering,
     {
-        let index_bounds = self.index.find_bound_by(cmp);
-        self.data.find_from_bound(
-            index_bounds
-                .map(|item| item.bound)
-                .unwrap_or(SequenceBound::None),
-            |item| item.find_bound_by(cmp).to_cmp_value(),
-        )
+        if self
+            .upper_bound()
+            .is_some_and(|last| cmp(last) == std::cmp::Ordering::Less)
+        {
+            SequenceBound::UpperTail(self.data.tail_link().clone())
+        } else if self
+            .lower_bound()
+            .is_some_and(|first| cmp(first) == std::cmp::Ordering::Greater)
+        {
+            SequenceBound::LowerHead(self.data.head_link().clone())
+        } else {
+            let index_bounds = self.index.find_bound_by(cmp);
+            self.data.find_from_bound(
+                index_bounds
+                    .map(|item| item.bound)
+                    .unwrap_or(SequenceBound::None),
+                |item| item.locate_by(cmp),
+            )
+        }
     }
 }
 // SAFETY: The tree owns all its nodes, the links never leave it and `&self` never changes a node.
@@ -518,6 +530,13 @@ mod tests {
 
     mod insert {
         use super::*;
+        use crate::sbtree::sequence_block::BLOCK_SIZE;
+
+        const SIZE: i32 = BLOCK_SIZE as i32;
+
+        fn block_sizes(seq: &SBtree<i32>) -> Vec<i32> {
+            seq.blocks().iter().map(|item| item.len() as i32).collect()
+        }
 
         #[test]
         fn test_insert() {
@@ -562,82 +581,61 @@ mod tests {
 
         #[test]
         fn test_insert_into_full_block_keeps_order() {
-            // Build two blocks where the *second* is full and the *first* has free space,
-            // then append a value above everything. The overflow path must spill forward
-            // (or allocate a new block) -- never backward into the lower block.
-            let mut seq = SBtree::new();
+            // Two blocks where the second is full and the first has free space, then a value above
+            // everything. It must never be moved backward into the lower block.
+            let mut seq: SBtree<i32> = (0..2 * SIZE).collect();
 
-            for value in 1..=6 {
-                assert_eq!(seq.insert(value), None);
-            }
-            // Block 1 is now full, so this opens block 2.
-            for value in 7..=12 {
-                assert_eq!(seq.insert(value), None);
-            }
-            // Free up space in block 1 while block 2 stays full.
-            for value in 1..=3 {
+            for value in 0..SIZE / 2 {
                 assert_eq!(seq.remove(&value), Some(value));
             }
+            assert_eq!(block_sizes(&seq), [SIZE - SIZE / 2, SIZE]);
 
-            assert_eq!(seq.insert(13), None);
-            assert_eq!(seq.len(), 10);
-            assert_eq!(
-                seq.into_iter().collect::<Vec<i32>>(),
-                vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
-            );
+            assert_eq!(seq.insert(2 * SIZE), None);
+            assert_eq!(block_sizes(&seq), [SIZE - SIZE / 2, SIZE, 1]);
+            assert!(seq.into_iter().eq(SIZE / 2..=2 * SIZE));
         }
 
         #[test]
         fn test_insert_duplicate_into_full_block_is_rejected() {
-            for duplicate in 1..=6 {
-                let mut seq = SBtree::from((1..=6).collect::<Vec<i32>>());
+            let mut seq: SBtree<i32> = (0..SIZE).collect();
 
+            for duplicate in 0..SIZE {
                 assert_eq!(seq.insert(duplicate), Some(duplicate));
-                assert_eq!(seq.len(), 6);
-                assert_eq!(seq.blocks(), vec![vec![&1, &2, &3, &4, &5, &6]]);
+                assert_eq!(block_sizes(&seq), [SIZE]);
             }
+            assert!(seq.into_iter().eq(0..SIZE));
         }
 
         #[test]
         fn test_insert_lands_inside_the_block_after_a_converged_scan() {
-            // The backward half of the convergent scan stops on a block that sorts below the
-            // value and must not conclude the value belongs in the gap right after it: the
-            // value can still belong *inside* the following block. Here 40 belongs inside
-            // [37, 39, 41], not between [24, 27, 30, 32] and it.
-            let mut seq = SBtree::new();
+            // Without an index the list is searched from both ends. A value which belongs inside a
+            // block has to end up there and not in a new block before or after it.
+            for block in 0..4 {
+                let first = block * SIZE * 2;
+                let mut seq: SBtree<i32> = (0..4 * SIZE).map(|i| i * 2).collect();
 
-            for value in [39, 24, 30, 10, 18, 15, 17, 0, 37, 32, 41, 23, 27, 40] {
-                seq.insert(value);
+                // Make room for one value.
+                assert_eq!(seq.remove(&(first + 2)), Some(first + 2));
+                assert_eq!(seq.insert(first + 1), None);
+                assert_eq!(block_sizes(&seq), [SIZE; 4]);
+                assert_eq!(seq.blocks()[block as usize][1], &(first + 1));
+                assert!(seq.iter().is_sorted());
             }
-            assert_eq!(
-                seq.blocks()
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .collect::<Vec<i32>>(),
-                vec![0, 10, 15, 17, 18, 23, 24, 27, 30, 32, 37, 39, 40, 41]
-            );
         }
 
         #[test]
         fn test_insert_inside_full_block_keeps_order() {
-            // Minimal shrink of the randomized stress failure. After the first seven
-            // inserts the layout is [[7], [14, 20, 25, 28, 29, 30]]; 27 then belongs
-            // *strictly inside* the full second block, which no spill direction can
-            // satisfy -- the block has to give up a slot.
-            let mut seq = SBtree::new();
+            // The value belongs strictly inside the full second block, so the block has to split.
+            for gap in 0..SIZE - 1 {
+                let value = (SIZE + gap) * 2 + 1;
+                let mut seq: SBtree<i32> = (0..2 * SIZE).map(|i| i * 2).collect();
 
-            for value in [29, 14, 30, 20, 28, 25, 7, 10, 27] {
-                seq.insert(value);
+                assert_eq!(seq.insert(value), None);
+                assert_eq!(seq.blocks().len(), 3);
+                assert_eq!(seq.len(), 2 * BLOCK_SIZE + 1);
+                assert_eq!(seq.find_bound(&value), SequenceBound::Equal(&value));
+                assert!(seq.iter().is_sorted());
             }
-            assert_eq!(
-                seq.blocks()
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .collect::<Vec<i32>>(),
-                vec![7, 10, 14, 20, 25, 27, 28, 29, 30]
-            );
         }
     }
 

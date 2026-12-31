@@ -3,15 +3,12 @@ use std::{
     ops::{Add, AddAssign, Div, Shl, Sub, SubAssign},
 };
 
-use super::{
-    link_node::NodeLink,
-    sequence::{Sequence, SequenceBound},
-    sequence_block::SequenceBlock,
-};
+use super::{link_node::NodeLink, sequence::SequenceBound, sequence_block::SequenceBlock};
 
 const SIDE_SPACE_THRESHOLD: usize = 3;
 const FULL_SPACE_THRESHOLD: usize = SIDE_SPACE_THRESHOLD + SIDE_SPACE_THRESHOLD;
 const ENTRY_THRESHOLD: usize = FULL_SPACE_THRESHOLD + 1;
+const REBALANCE_FACTOR: usize = 32;
 
 type LinkType<T> = NodeLink<SequenceBlock<T>>;
 
@@ -36,6 +33,10 @@ impl<T: Ord> IndexNodeBound<T> {
     #[inline(always)]
     pub fn is_none(&self) -> bool {
         self.bound.is_none()
+    }
+    #[inline(always)]
+    pub fn is_equals(&self) -> bool {
+        matches!(self.bound, SequenceBound::Equal(_))
     }
 }
 
@@ -359,15 +360,10 @@ impl<T: Ord> IndexLayerEntry<T> {
         let Some(node) = self.link.as_ref() else {
             return SequenceBound::None;
         };
-        match node.value.find_bound_by(cmp) {
-            SequenceBound::None => SequenceBound::None,
-            SequenceBound::Equal(_) => SequenceBound::Equal(self.link.clone()),
-            SequenceBound::Lower(_) | SequenceBound::LowerHead(_) => {
-                SequenceBound::Lower(self.link.clone())
-            }
-            SequenceBound::Upper(_) | SequenceBound::UpperTail(_) => {
-                SequenceBound::Upper(self.link.clone())
-            }
+        match node.value.locate_by(cmp) {
+            std::cmp::Ordering::Equal => SequenceBound::Equal(self.link.clone()),
+            std::cmp::Ordering::Greater => SequenceBound::Lower(self.link.clone()),
+            std::cmp::Ordering::Less => SequenceBound::Upper(self.link.clone()),
         }
     }
     fn get_childs(&self) -> Option<(IndexLayerEntry<T>, IndexLayerEntry<T>)> {
@@ -498,7 +494,7 @@ impl<T: Ord> IndexLayerEntry<T> {
         let mut moved = Balance::with_offset(self.space.offset.map(|_| 0isize));
         let mut shift = 0;
 
-        if inbalance > SIDE_SPACE_THRESHOLD
+        if inbalance > SIDE_SPACE_THRESHOLD.max(self.len().div_ceil(REBALANCE_FACTOR))
             || self.space.offset < SIDE_SPACE_THRESHOLD
             || self.space.rest < SIDE_SPACE_THRESHOLD
         {
@@ -568,7 +564,7 @@ impl<T: Ord> IndexLayer<T> {
     fn first_layer(root: &IndexLayerEntry<T>, len: usize) -> Option<Self> {
         let total_space_len = len - 2;
 
-        if total_space_len < (4 * SIDE_SPACE_THRESHOLD) {
+        if total_space_len < (FULL_SPACE_THRESHOLD + FULL_SPACE_THRESHOLD) {
             return None;
         }
         let mut index = Self {
@@ -705,8 +701,9 @@ impl<T: Ord> LayeredIndex<T> {
 
         if found.is_none() {
             return None;
+        } else if found.is_equals() {
+            return Some(found);
         }
-
         for layer in self.layers.iter() {
             let next_found = layer.find_bound_by(&found, &cmp);
 
@@ -714,6 +711,10 @@ impl<T: Ord> LayeredIndex<T> {
                 break;
             }
             found = next_found;
+
+            if found.is_equals() {
+                break;
+            }
         }
         Some(found)
     }
@@ -880,6 +881,7 @@ impl<T: Ord> LayeredIndex<T> {
 mod tests {
     use super::*;
     use crate::sbtree::SequenceList;
+    use crate::sbtree::sequence::Sequence;
     use std::vec;
 
     fn block<T: Ord>(value: T) -> SequenceBlock<T> {

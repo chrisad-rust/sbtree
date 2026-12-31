@@ -1,17 +1,17 @@
 use super::sequence::{Sequence, SequenceBound};
 use std::{fmt::Debug, mem::MaybeUninit, ops::Div};
 
-const BLOCK_SIZE: usize = 6;
+pub(super) const BLOCK_SIZE: usize = 32;
 
 pub struct SequenceBlock<T: Ord> {
-    values: Box<[MaybeUninit<T>]>,
+    values: [MaybeUninit<T>; BLOCK_SIZE],
     len: usize,
 }
 
 impl<T: Ord> SequenceBlock<T> {
     pub fn new() -> Self {
         Self {
-            values: Box::new_uninit_slice(BLOCK_SIZE),
+            values: [const { MaybeUninit::uninit() }; BLOCK_SIZE],
             len: 0,
         }
     }
@@ -60,6 +60,21 @@ impl<T: Ord> SequenceBlock<T> {
         self.values[0..self.len].binary_search_by(|item| cmp(unsafe { item.assume_init_ref() }))
     }
 
+    /// Tells where the block is compared to the searched value, `Equal` if it is in its range.
+    #[inline]
+    pub fn locate_by<CompareFn>(&self, cmp: CompareFn) -> std::cmp::Ordering
+    where
+        CompareFn: Fn(&T) -> std::cmp::Ordering,
+    {
+        match (self.lower_bound(), self.upper_bound()) {
+            (Some(first), _) if cmp(first) == std::cmp::Ordering::Greater => {
+                std::cmp::Ordering::Greater
+            }
+            (_, Some(last)) if cmp(last) == std::cmp::Ordering::Less => std::cmp::Ordering::Less,
+            _ => std::cmp::Ordering::Equal,
+        }
+    }
+
     /// The caller must not change the order of the value.
     pub fn get_mut_by<CompareFn>(&mut self, cmp: CompareFn) -> Option<&mut T>
     where
@@ -99,34 +114,12 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
         if self.is_full() {
             return Some(value);
         }
-        let _ = self.values[self.len].write(value);
-        let mut start_swap = self.is_empty();
-
-        for i in 0..self.len {
-            if !start_swap {
-                let cmp = unsafe {
-                    self.values[i]
-                        .assume_init_ref()
-                        .cmp(self.values[self.len].assume_init_ref())
-                };
-                match cmp {
-                    std::cmp::Ordering::Less => continue,
-                    std::cmp::Ordering::Equal => {
-                        return Some(unsafe {
-                            std::mem::replace(&mut self.values[self.len], MaybeUninit::uninit())
-                                .assume_init()
-                        });
-                    }
-                    std::cmp::Ordering::Greater => {
-                        self.values.swap(i, self.len);
-                        start_swap = true;
-                    }
-                };
-            } else {
-                self.values.swap(i, self.len);
-            }
-        }
+        let Err(index) = self.search_by(|item| item.cmp(&value)) else {
+            return Some(value);
+        };
+        self.values[self.len].write(value);
         self.len += 1;
+        self.values[index..self.len].rotate_right(1);
         None
     }
     fn remove_by<CompareFn>(&mut self, cmp: CompareFn) -> Option<T>
@@ -236,7 +229,10 @@ impl<T: Ord> IntoIterator for SequenceBlock<T> {
 
     fn into_iter(mut self) -> Self::IntoIter {
         SequenceBlockIntoIter {
-            values: std::mem::replace(&mut self.values, Box::new_uninit_slice(0)),
+            values: std::mem::replace(
+                &mut self.values,
+                [const { MaybeUninit::uninit() }; BLOCK_SIZE],
+            ),
             len: std::mem::replace(&mut self.len, 0),
             index: 0,
         }
@@ -298,7 +294,7 @@ impl<'a, T> DoubleEndedIterator for SequenceBlockIterMut<'a, T> {
 }
 
 pub struct SequenceBlockIntoIter<T> {
-    values: Box<[MaybeUninit<T>]>,
+    values: [MaybeUninit<T>; BLOCK_SIZE],
     index: usize,
     len: usize,
 }
@@ -335,18 +331,17 @@ mod tests {
 
         #[test]
         fn test_full_insert() {
-            let mut block: SequenceBlock<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
+            let mut values: Vec<usize> = (0..BLOCK_SIZE).collect();
+            fastrand::Rng::with_seed(1).shuffle(&mut values);
+            let mut block: SequenceBlock<usize> = values.into_iter().collect();
 
             assert_eq!(block.len, BLOCK_SIZE);
             assert!(!block.is_empty());
             assert!(block.is_full());
-            assert_eq!(block.lower_bound().cloned(), Some(-100));
-            assert_eq!(block.upper_bound().cloned(), Some(100));
+            assert_eq!(block.lower_bound().cloned(), Some(0));
+            assert_eq!(block.upper_bound().cloned(), Some(BLOCK_SIZE - 1));
             assert_eq!(block.insert(500), Some(500));
-            assert_eq!(
-                block.into_iter().collect::<Vec<i32>>(),
-                vec![-100, -50, 0, 3, 50, 100]
-            );
+            assert!(block.into_iter().eq(0..BLOCK_SIZE));
         }
 
         #[test]
@@ -368,15 +363,17 @@ mod tests {
 
         #[test]
         fn test_remove_mid() {
-            let mut block: SequenceBlock<i32> = [0, 50, -50, 100, -100, 3].into_iter().collect();
+            let middle = BLOCK_SIZE / 2;
+            let mut block: SequenceBlock<usize> = (0..BLOCK_SIZE).collect();
 
-            assert_eq!(block.remove(&3), Some(3));
+            assert_eq!(block.remove(&middle), Some(middle));
             assert_eq!(block.len, BLOCK_SIZE - 1);
             assert!(!block.is_full());
             assert!(!block.is_empty());
-            assert_eq!(
-                block.into_iter().collect::<Vec<i32>>(),
-                vec![-100, -50, 0, 50, 100]
+            assert!(
+                block
+                    .into_iter()
+                    .eq((0..BLOCK_SIZE).filter(|item| *item != middle))
             );
         }
 

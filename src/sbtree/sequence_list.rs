@@ -64,11 +64,27 @@ impl<T: Ord> SequenceList<T> {
         let (mut begin, mut end) = match bound {
             SequenceBound::None => (self.head.clone(), self.tail.clone()),
             SequenceBound::Equal(link) => return SequenceBound::Equal(link),
-            SequenceBound::Upper(link) | SequenceBound::UpperTail(link) => {
-                (link, self.tail.clone())
+            SequenceBound::Upper(mut link) | SequenceBound::UpperTail(mut link) => {
+                while let Some(node) = link.as_ref() {
+                    match cmp(&node.value) {
+                        std::cmp::Ordering::Less => link = node.next.clone(),
+                        std::cmp::Ordering::Equal => return SequenceBound::Equal(link),
+                        std::cmp::Ordering::Greater => return SequenceBound::Lower(link),
+                    }
+                }
+                return SequenceBound::UpperTail(self.tail.clone());
             }
-            SequenceBound::Lower(link) | SequenceBound::LowerHead(link) => {
-                (self.head.clone(), link)
+            SequenceBound::Lower(mut link) | SequenceBound::LowerHead(mut link) => {
+                while let Some(node) = link.as_ref() {
+                    match cmp(&node.value) {
+                        std::cmp::Ordering::Greater => link = node.prev.clone(),
+                        std::cmp::Ordering::Equal => return SequenceBound::Equal(link),
+                        std::cmp::Ordering::Less => {
+                            return SequenceBound::Lower(node.next.clone());
+                        }
+                    }
+                }
+                return SequenceBound::LowerHead(self.head.clone());
             }
         };
         loop {
