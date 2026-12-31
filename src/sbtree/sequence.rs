@@ -51,7 +51,8 @@ pub trait SequenceBound<T> {
 }
 
 pub trait SequenceBoundMut<T>: SequenceBound<T> {
-    /// Inserts the value at its sorted place and moves the bound to it.
+    /// Inserts the value at its sorted place and moves the bound to it. Nothing is searched if this
+    /// is directly before or after the current value, e.g. for ascending or descending values.
     /// Returns the value again and stays if it could not be inserted, e.g. because it already exists.
     fn insert(&mut self, value: T) -> Option<T>;
     /// Removes the current value and moves the bound to the previous one.

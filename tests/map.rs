@@ -1,7 +1,10 @@
 // Miri checks the `unsafe` code but is very slow, so the big tests use smaller sizes for it:
 // cargo +nightly miri test
 use fastrand::Rng;
-use sbtree::SBtreeMap;
+use sbtree::{
+    AsSequence, AsSequenceMut, SBtreeMap, Sequence, SequenceAlignment, SequenceBound,
+    SequenceBoundMut, map::MapEntry,
+};
 use std::{collections::BTreeMap, hash::Hash};
 
 fn key(value: u32) -> String {
@@ -62,6 +65,67 @@ mod api {
 
         ascending.clear();
         assert_eq!(ascending, SBtreeMap::default());
+    }
+}
+
+mod seq {
+    use super::*;
+
+    #[test]
+    fn test_sequence_is_searched_by_the_key() {
+        // The values have no order, only the key is needed.
+        let mut map = SBtreeMap::from([(2, 0.2), (4, 0.4)]);
+        let seq = map.as_seq_mut();
+
+        let bound = seq.find_bound(&3);
+        assert_eq!(bound.align(), SequenceAlignment::Lower);
+        assert_eq!(bound.as_ref().map(MapEntry::key), Some(&4));
+        assert_eq!(bound.prev().as_ref().map(MapEntry::value), Some(&0.2));
+
+        // An existing key keeps its value.
+        let rejected = seq.insert(MapEntry::new(2, 9.9)).err();
+        assert_eq!(rejected.map(MapEntry::into_pair), Some((2, 9.9)));
+        assert_eq!(seq.remove(&4).map(MapEntry::into_pair), Some((4, 0.4)));
+        assert_eq!(seq.len(), 1);
+        assert_eq!(map, SBtreeMap::from([(2, 0.2)]));
+        assert!(!map.as_seq().is_empty());
+    }
+
+    #[test]
+    fn test_value_mut_at_bound() {
+        let mut map: SBtreeMap<u32, u32> = (0..100).map(|i| (i * 2, 0)).collect();
+        let mut bound = map.as_seq_mut().lower_bound_mut();
+
+        for value in 0..100 {
+            *bound.value_mut().unwrap() = value;
+            bound = bound.next();
+        }
+        // After the last value and for a missing key there is nothing to change.
+        assert_eq!(bound.value_mut(), None);
+        assert_eq!(map.as_seq_mut().find_bound_mut(&3).value_mut(), None);
+        assert!(map.iter().all(|(key, value)| *key == value * 2));
+
+        let mut bound = map.as_seq_mut().find_bound_mut(&4);
+        assert!(bound.insert(MapEntry::new(5, 0)).is_none());
+        bound.value_mut().map(|value| *value = 50);
+        assert_eq!((map[&4], map[&5], map[&6]), (2, 50, 3));
+    }
+
+    #[test]
+    fn test_insert_and_pop_at_bound() {
+        let mut map: SBtreeMap<String, u32> = (0..100).map(|i| (key(i * 10), i * 10)).collect();
+        let mut bound = map.as_seq_mut().find_bound_mut(&key(500));
+
+        for value in 501..510 {
+            assert!(bound.insert(MapEntry::new(key(value), value)).is_none());
+        }
+        assert!(bound.insert(MapEntry::new(key(505), 0)).is_some());
+        assert_eq!(bound.pop().map(MapEntry::into_pair), Some((key(509), 509)));
+        assert_eq!(bound.as_ref().map(MapEntry::value), Some(&508));
+
+        assert_eq!(map.len(), 108);
+        assert!(map.iter().all(|(name, value)| *name == key(*value)));
+        assert!(map.keys().is_sorted());
     }
 }
 

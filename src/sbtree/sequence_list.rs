@@ -95,6 +95,30 @@ impl<'a, T: Ord> SequenceListBound<'a, T, &'a mut SequenceList<T>> {
 }
 impl<'a, T: Ord> SequenceBoundMut<T> for SequenceListBound<'a, T, &'a mut SequenceList<T>> {
     fn insert(&mut self, value: T) -> Option<T> {
+        if let Some(node) = self.current.as_ref() {
+            let (prev, next) = (node.prev.as_ref(), node.next.as_ref());
+
+            let align = match value.cmp(&node.value) {
+                std::cmp::Ordering::Equal => return Some(value),
+                std::cmp::Ordering::Less if prev.is_none_or(|item| value > item.value) => {
+                    SequenceAlignment::Lower
+                }
+                std::cmp::Ordering::Greater if next.is_none_or(|item| value < item.value) => {
+                    SequenceAlignment::Upper
+                }
+                _ => SequenceAlignment::None,
+            };
+            if !align.is_none() {
+                let place = (align, self.current.clone());
+                let (rejected, link) = self.seq.insert_at_bound(place, value);
+
+                if rejected.is_none() {
+                    self.align = SequenceAlignment::Equal;
+                    self.current = link;
+                }
+                return rejected;
+            }
+        }
         match self.seq.insert(value) {
             Ok(new_bound) => {
                 self.align = new_bound.align;

@@ -1,6 +1,6 @@
 use crate::sbtree::{
-    SBtree, SBtreeIntoIterator, SBtreeIter, SBtreeIterMut, Sequence, SequenceAlignment,
-    SequenceBound,
+    AsSequence, AsSequenceMut, SBtree, SBtreeBound, SBtreeIntoIterator, SBtreeIter, SBtreeIterMut,
+    Sequence, SequenceAlignment, SequenceBound, SequenceBoundMut,
 };
 use std::{
     borrow::Borrow,
@@ -11,19 +11,32 @@ use std::{
     ops::Index,
 };
 
-/// Ordered and compared by the key only, because this is how the tree has to sort it.
-struct MapEntry<K, V> {
+/// One entry of the map. Ordered and compared by the key only, because this is how the tree has to
+/// sort it, so entries with the same key but different values are equal.
+///
+/// The map never hands out a `&mut MapEntry`, it would allow to change the key.
+#[derive(Debug, Clone)]
+pub struct MapEntry<K, V> {
     key: K,
     value: V,
 }
 impl<K, V> MapEntry<K, V> {
+    pub fn new(key: K, value: V) -> Self {
+        Self { key, value }
+    }
+    pub fn key(&self) -> &K {
+        &self.key
+    }
+    pub fn value(&self) -> &V {
+        &self.value
+    }
     fn as_pair(&self) -> (&K, &V) {
         (&self.key, &self.value)
     }
     fn as_pair_mut(&mut self) -> (&K, &mut V) {
         (&self.key, &mut self.value)
     }
-    fn into_pair(self) -> (K, V) {
+    pub fn into_pair(self) -> (K, V) {
         (self.key, self.value)
     }
 }
@@ -44,31 +57,157 @@ impl<K: Ord, V> PartialOrd for MapEntry<K, V> {
     }
 }
 
+/// The entries of the map as a sequence, which is searched by the key.
+///
+/// It is compared by the keys only, compare the maps to include the values.
+pub struct Seq<K: Ord, V> {
+    tree: SBtree<MapEntry<K, V>>,
+}
+impl<K: Ord, V> Eq for Seq<K, V> {}
+impl<K: Ord, V> PartialEq for Seq<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.tree == other.tree
+    }
+}
+impl<K: Ord, V> Sequence<MapEntry<K, V>> for Seq<K, V> {
+    type KeyType = K;
+    type BoundType<'a>
+        = SeqBound<<SBtree<MapEntry<K, V>> as Sequence<MapEntry<K, V>>>::BoundType<'a>>
+    where
+        Self: 'a;
+    type BoundMutType<'a>
+        = SeqBound<<SBtree<MapEntry<K, V>> as Sequence<MapEntry<K, V>>>::BoundMutType<'a>>
+    where
+        Self: 'a;
+
+    fn len(&self) -> usize {
+        self.tree.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.tree.is_empty()
+    }
+    fn lower_bound(&self) -> Self::BoundType<'_> {
+        SeqBound(self.tree.lower_bound())
+    }
+    fn lower_bound_mut(&mut self) -> Self::BoundMutType<'_> {
+        SeqBound(self.tree.lower_bound_mut())
+    }
+    fn upper_bound(&self) -> Self::BoundType<'_> {
+        SeqBound(self.tree.upper_bound())
+    }
+    fn upper_bound_mut(&mut self) -> Self::BoundMutType<'_> {
+        SeqBound(self.tree.upper_bound_mut())
+    }
+    /// Unlike `SBtreeMap::insert`, this keeps the stored value if the key already exists.
+    fn insert(&mut self, value: MapEntry<K, V>) -> Result<Self::BoundMutType<'_>, MapEntry<K, V>> {
+        self.tree.insert(value).map(SeqBound)
+    }
+    fn remove_by<CompareFn>(&mut self, cmp: CompareFn) -> Option<MapEntry<K, V>>
+    where
+        CompareFn: Fn(&K) -> Ordering,
+    {
+        self.tree.remove_by(|item| cmp(&item.key))
+    }
+    fn pop_lower_bound(&mut self) -> Option<MapEntry<K, V>> {
+        self.tree.pop_lower_bound()
+    }
+    fn pop_upper_bound(&mut self) -> Option<MapEntry<K, V>> {
+        self.tree.pop_upper_bound()
+    }
+    fn find_bound_by<CompareFn>(&self, cmp: CompareFn) -> Self::BoundType<'_>
+    where
+        CompareFn: Fn(&K) -> Ordering,
+    {
+        SeqBound(self.tree.find_bound_by(|item| cmp(&item.key)))
+    }
+    fn find_bound_mut_by<CompareFn>(&mut self, cmp: CompareFn) -> Self::BoundMutType<'_>
+    where
+        CompareFn: Fn(&K) -> Ordering,
+    {
+        SeqBound(self.tree.find_bound_mut_by(|item| cmp(&item.key)))
+    }
+    fn clear(&mut self) {
+        self.tree.clear();
+    }
+}
+impl<K: Ord, V> IntoIterator for Seq<K, V> {
+    type Item = MapEntry<K, V>;
+    type IntoIter = SBtreeIntoIterator<MapEntry<K, V>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.tree.into_iter()
+    }
+}
+
+/// A bound of the tree as a bound of the map's sequence.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SeqBound<Bound>(Bound);
+
+impl<'a, K: Ord, V> SeqBound<SBtreeBound<'a, MapEntry<K, V>, &'a mut SBtree<MapEntry<K, V>>>> {
+    /// Returns `None` if the bound is not `Equal`, so a missing key never changes its neighbour.
+    pub fn value_mut(&mut self) -> Option<&mut V> {
+        if !self.align().is_equals() {
+            return None;
+        }
+        self.0.as_mut().map(|item| &mut item.value)
+    }
+}
+impl<K: Ord, V, Bound: SequenceBound<MapEntry<K, V>>> SequenceBound<MapEntry<K, V>>
+    for SeqBound<Bound>
+{
+    type SeqType = Seq<K, V>;
+
+    fn align(&self) -> SequenceAlignment {
+        self.0.align()
+    }
+    fn as_ref(&self) -> Option<&MapEntry<K, V>> {
+        self.0.as_ref()
+    }
+    fn next(self) -> Self {
+        Self(self.0.next())
+    }
+    fn prev(self) -> Self {
+        Self(self.0.prev())
+    }
+}
+impl<K: Ord, V, Bound: SequenceBoundMut<MapEntry<K, V>>> SequenceBoundMut<MapEntry<K, V>>
+    for SeqBound<Bound>
+{
+    fn insert(&mut self, value: MapEntry<K, V>) -> Option<MapEntry<K, V>> {
+        self.0.insert(value)
+    }
+    fn pop(&mut self) -> Option<MapEntry<K, V>> {
+        self.0.pop()
+    }
+}
+
 /// A sorted map with the same functions as `std::collections::BTreeMap`.
 pub struct SBtreeMap<K: Ord, V> {
-    inner: SBtree<MapEntry<K, V>>,
+    inner: Seq<K, V>,
 }
 
 impl<K: Ord, V> SBtreeMap<K, V> {
     pub fn new() -> Self {
         Self {
-            inner: SBtree::new(),
+            inner: Seq {
+                tree: SBtree::new(),
+            },
         }
     }
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.inner.tree.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.inner.tree.is_empty()
     }
     pub fn clear(&mut self) {
-        self.inner.clear();
+        self.inner.tree.clear();
     }
     /// Replaces the value if the key already exists and returns the old one.
     /// The stored key is kept.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let entry = self.inner.insert(MapEntry { key, value }).err()?;
-        let stored = self.inner.get_mut_by(|item| item.cmp(&entry))?;
+        let entry = self.inner.tree.insert(MapEntry { key, value }).err()?;
+        let stored = self.inner.tree.get_mut_by(|item| item.cmp(&entry))?;
 
         Some(std::mem::replace(&mut stored.value, entry.value))
     }
@@ -92,6 +231,7 @@ impl<K: Ord, V> SBtreeMap<K, V> {
         Q: Ord + ?Sized,
     {
         self.inner
+            .tree
             .get_mut_by(|item| item.key.borrow().cmp(key))
             .map(|item| &mut item.value)
     }
@@ -100,7 +240,10 @@ impl<K: Ord, V> SBtreeMap<K, V> {
         K: Borrow<Q> + Ord,
         Q: Ord + ?Sized,
     {
-        let bound = self.inner.find_bound_by(|item| item.key.borrow().cmp(key));
+        let bound = self
+            .inner
+            .tree
+            .find_bound_by(|item| item.key.borrow().cmp(key));
 
         match bound.align() {
             SequenceAlignment::Equal => bound.to_ref().map(MapEntry::as_pair),
@@ -121,29 +264,38 @@ impl<K: Ord, V> SBtreeMap<K, V> {
         Q: Ord + ?Sized,
     {
         self.inner
+            .tree
             .remove_by(|item| item.key.borrow().cmp(key))
             .map(MapEntry::into_pair)
     }
     pub fn first_key_value(&self) -> Option<(&K, &V)> {
-        self.inner.lower_bound().to_ref().map(MapEntry::as_pair)
+        self.inner
+            .tree
+            .lower_bound()
+            .to_ref()
+            .map(MapEntry::as_pair)
     }
     pub fn last_key_value(&self) -> Option<(&K, &V)> {
-        self.inner.upper_bound().to_ref().map(MapEntry::as_pair)
+        self.inner
+            .tree
+            .upper_bound()
+            .to_ref()
+            .map(MapEntry::as_pair)
     }
     pub fn pop_first(&mut self) -> Option<(K, V)> {
-        self.inner.pop_lower_bound().map(MapEntry::into_pair)
+        self.inner.tree.pop_lower_bound().map(MapEntry::into_pair)
     }
     pub fn pop_last(&mut self) -> Option<(K, V)> {
-        self.inner.pop_upper_bound().map(MapEntry::into_pair)
+        self.inner.tree.pop_upper_bound().map(MapEntry::into_pair)
     }
     pub fn iter(&self) -> Iter<'_, K, V> {
         Iter {
-            inner: self.inner.iter(),
+            inner: self.inner.tree.iter(),
         }
     }
     pub fn iter_mut(&mut self) -> IterMut<'_, K, V> {
         IterMut {
-            inner: self.inner.iter_mut(),
+            inner: self.inner.tree.iter_mut(),
         }
     }
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &K> + ExactSizeIterator + FusedIterator {
@@ -158,6 +310,18 @@ impl<K: Ord, V> SBtreeMap<K, V> {
         &mut self,
     ) -> impl DoubleEndedIterator<Item = &mut V> + ExactSizeIterator + FusedIterator {
         self.iter_mut().map(|(_, value)| value)
+    }
+}
+impl<K: Ord, V> AsSequence<MapEntry<K, V>> for SBtreeMap<K, V> {
+    type SeqType = Seq<K, V>;
+
+    fn as_seq(&self) -> &'_ Self::SeqType {
+        &self.inner
+    }
+}
+impl<K: Ord, V> AsSequenceMut<MapEntry<K, V>> for SBtreeMap<K, V> {
+    fn as_seq_mut(&mut self) -> &'_ mut Self::SeqType {
+        &mut self.inner
     }
 }
 impl<K: Ord, V> Default for SBtreeMap<K, V> {
@@ -240,7 +404,7 @@ impl<K: Ord, V> IntoIterator for SBtreeMap<K, V> {
 
     fn into_iter(self) -> Self::IntoIter {
         IntoIter {
-            inner: self.inner.into_iter(),
+            inner: self.inner.tree.into_iter(),
         }
     }
 }

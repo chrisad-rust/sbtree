@@ -110,15 +110,71 @@ impl<'a, T: Ord> SBtreeBound<'a, T, &'a SBtree<T>> {
         BlockBound::new(&node.value, self.index).to_ref()
     }
 }
+impl<'a, T: Ord> SBtreeBound<'a, T, &'a mut SBtree<T>> {
+    /// The current value. The caller must not change its order, so this is not public.
+    pub(crate) fn as_mut(&mut self) -> Option<&mut T> {
+        let index = self.block_bound()?.value_index()?;
+        self.current.as_mut()?.value.get_mut(index)
+    }
+    /// Like `align_at` of the block, but at its ends the value also has to fit to the next block.
+    fn align_at(&self, index: usize, value: &T) -> SequenceAlignment {
+        let Some(node) = self.current.as_ref() else {
+            return SequenceAlignment::None;
+        };
+        let align = node.value.align_at(index, value);
+        let neighbour = match align {
+            SequenceAlignment::LowerHead => node.prev.as_ref(),
+            SequenceAlignment::UpperTail => node.next.as_ref(),
+            _ => None,
+        };
+        match neighbour.map(|item| item.value.locate_by(|item| item.cmp(value))) {
+            // The neighbour is on the other side of the value.
+            Some(std::cmp::Ordering::Less) if align.is_before() => align,
+            Some(std::cmp::Ordering::Greater) if align.is_after() => align,
+            Some(_) => SequenceAlignment::None,
+            None => align,
+        }
+    }
+}
 impl<'a, T: Ord> SequenceBoundMut<T> for SBtreeBound<'a, T, &'a mut SBtree<T>> {
     fn insert(&mut self, value: T) -> Option<T> {
-        match self.seq.insert(value) {
-            Ok(new_bound) => {
-                self.current = new_bound.current;
-                self.index = new_bound.index;
+        let index = self.block_bound().and_then(|item| item.value_index());
+        let index = index.unwrap_or_default();
+
+        // `Equal` is a place inside of the block here, only the ends can move to another block.
+        let (align, new_index) = match self.align_at(index, &value) {
+            SequenceAlignment::Equal => return Some(value),
+            SequenceAlignment::Lower => (SequenceAlignment::Equal, index),
+            SequenceAlignment::Upper => (SequenceAlignment::Equal, index + 1),
+            SequenceAlignment::LowerHead => (SequenceAlignment::Lower, index),
+            SequenceAlignment::UpperTail => (SequenceAlignment::Upper, index + 1),
+            SequenceAlignment::None => match self.seq.insert(value) {
+                Ok(new_bound) => {
+                    self.current = new_bound.current;
+                    self.index = new_bound.index;
+                    return None;
+                }
+                Err(value) => return Some(value),
+            },
+        };
+        match self.current.as_mut() {
+            Some(node) if !node.value.is_full() => {
+                node.value.insert_at(new_index, value);
+                self.seq.len += 1;
+                self.index = Ok(new_index);
                 None
             }
-            Err(value) => Some(value),
+            _ => match self
+                .seq
+                .insert_at_block((align, self.current.clone()), value)
+            {
+                Ok((link, index)) => {
+                    self.current = link;
+                    self.index = Ok(index);
+                    None
+                }
+                Err(value) => Some(value),
+            },
         }
     }
     fn pop(&mut self) -> Option<T> {
@@ -232,6 +288,55 @@ impl<T: Ord> SBtree<T> {
             .map_or(Err(0), |node| node.value.find_bound_by(cmp).index);
         (link, index)
     }
+    /// Inserts the value into the found block, or into a new one if there is no space.
+    fn insert_at_block(
+        &mut self,
+        bound: (SequenceAlignment, BlockLink<T>),
+        value: T,
+    ) -> Result<(BlockLink<T>, usize), T> {
+        let (align, mut link) = bound;
+        let Some(node) = link.as_mut() else {
+            return Err(value);
+        };
+        // The block with space for the value.
+        let mut target = if !node.value.is_full() {
+            link
+        } else {
+            let neighbour = match align {
+                SequenceAlignment::None => return Err(value),
+                SequenceAlignment::Equal => {
+                    if node.value.find_bound(&value).align().is_equals() {
+                        return Err(value);
+                    }
+                    let upper = node.value.split_off_upper();
+                    let upper_link =
+                        self.insert_block((SequenceAlignment::Upper, link.clone()), upper);
+                    let is_lower = upper_link
+                        .as_ref()
+                        .is_some_and(|node| node.value.locate_by(|item| item.cmp(&value)).is_gt());
+
+                    match is_lower {
+                        true => link.clone(),
+                        false => upper_link,
+                    }
+                }
+                SequenceAlignment::Upper | SequenceAlignment::UpperTail => node.next.clone(),
+                SequenceAlignment::Lower | SequenceAlignment::LowerHead => node.prev.clone(),
+            };
+            if neighbour.as_ref().is_none_or(|node| node.value.is_full()) {
+                let link = self.insert_block((align, link), SequenceBlock::from(vec![value]));
+                self.len += 1;
+                return Ok((link, 0));
+            }
+            neighbour
+        };
+        let Some(node) = target.as_mut() else {
+            return Err(value);
+        };
+        let index = node.value.insert(value)?.index.unwrap_or_default();
+        self.len += 1;
+        Ok((target, index))
+    }
     fn insert_block(
         &mut self,
         bound: (SequenceAlignment, BlockLink<T>),
@@ -300,48 +405,9 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
             self.len = 1;
             return Ok(Self::BoundMutType::new(self, link, Ok(0)));
         }
-        let (align, mut link) = self.find_by(&|item: &T| item.cmp(&value));
-        let Some(node) = link.as_mut() else {
-            return Err(value);
-        };
-        // The block with space for the value.
-        let mut target = if !node.value.is_full() {
-            link
-        } else {
-            let neighbour = match align {
-                SequenceAlignment::None => return Err(value),
-                SequenceAlignment::Equal => {
-                    if node.value.find_bound(&value).align().is_equals() {
-                        return Err(value);
-                    }
-                    let upper = node.value.split_off_upper();
-                    let upper_link =
-                        self.insert_block((SequenceAlignment::Upper, link.clone()), upper);
-                    let is_lower = upper_link
-                        .as_ref()
-                        .is_some_and(|node| node.value.locate_by(|item| item.cmp(&value)).is_gt());
-
-                    match is_lower {
-                        true => link.clone(),
-                        false => upper_link,
-                    }
-                }
-                SequenceAlignment::Upper | SequenceAlignment::UpperTail => node.next.clone(),
-                SequenceAlignment::Lower | SequenceAlignment::LowerHead => node.prev.clone(),
-            };
-            if neighbour.as_ref().is_none_or(|node| node.value.is_full()) {
-                let link = self.insert_block((align, link), SequenceBlock::from(vec![value]));
-                self.len += 1;
-                return Ok(Self::BoundMutType::new(self, link, Ok(0)));
-            }
-            neighbour
-        };
-        let Some(node) = target.as_mut() else {
-            return Err(value);
-        };
-        let index = node.value.insert(value)?.index;
-        self.len += 1;
-        Ok(Self::BoundMutType::new(self, target, index))
+        let bound = self.find_by(&|item: &T| item.cmp(&value));
+        let (link, index) = self.insert_at_block(bound, value)?;
+        Ok(Self::BoundMutType::new(self, link, Ok(index)))
     }
 
     fn remove_by<CompareFn>(&mut self, cmp: CompareFn) -> Option<T>
@@ -992,6 +1058,110 @@ mod tests {
             assert_eq!(bound.as_ref(), Some(&0));
             assert_eq!(bound.insert(-1), None);
             assert_eq!(bound.as_ref(), Some(&-1));
+        }
+
+        #[test]
+        fn test_insert_in_place() {
+            // Into the gap in the middle of a block, between two blocks and at both ends.
+            const GAP: i32 = 1000;
+            let ascending: Vec<i32> = (1..GAP).collect();
+            let descending: Vec<i32> = (1..GAP).rev().collect();
+            let step = if cfg!(miri) { 40 } else { 1 };
+
+            for start in (0..LEN).step_by(step) {
+                for values in [&ascending, &descending] {
+                    let mut seq: SBtree<i32> = (0..LEN).map(|i| i * GAP).collect();
+                    let mut bound = seq.find_bound_mut(&(start * GAP));
+
+                    for value in values.iter().step_by(step) {
+                        let value = start * GAP + value;
+                        assert_eq!(bound.insert(value), None);
+                        assert_eq!(bound.insert(value), Some(value));
+                        assert_eq!(bound.align(), SequenceAlignment::Equal);
+                        assert_eq!(bound.as_ref(), Some(&value));
+                    }
+                    assert!(seq.iter().is_sorted());
+                    assert_eq!(seq.iter().count(), seq.len());
+                    assert_eq!(
+                        seq.len(),
+                        LEN as usize + values.iter().step_by(step).count()
+                    );
+                    assert_eq!(seq.index.validate(seq.data.head_link(), true), Ok(()));
+                }
+            }
+        }
+
+        #[test]
+        fn test_insert_in_place_does_not_search() {
+            use std::{cell::Cell, cmp::Ordering};
+            thread_local!(static COUNT: Cell<usize> = const { Cell::new(0) });
+
+            #[derive(Debug, PartialEq, Eq)]
+            struct Counted(i32);
+            impl Ord for Counted {
+                fn cmp(&self, other: &Self) -> Ordering {
+                    COUNT.set(COUNT.get() + 1);
+                    self.0.cmp(&other.0)
+                }
+            }
+            impl PartialOrd for Counted {
+                fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                    Some(self.cmp(other))
+                }
+            }
+            let mut seq: SBtree<Counted> = (0..LEN).map(|i| Counted(i * 1000)).collect();
+            let mut bound = seq.find_bound_mut(&Counted(LEN / 2 * 1000));
+            COUNT.set(0);
+
+            // The first block is full and has to split, all others only compare the neighbours.
+            assert_eq!(bound.insert(Counted(LEN / 2 * 1000 + 1)), None);
+            for value in 2..10 {
+                COUNT.set(0);
+                assert_eq!(bound.insert(Counted(LEN / 2 * 1000 + value)), None);
+                assert!(COUNT.get() <= 2, "{} comparisons", COUNT.get());
+            }
+        }
+
+        #[test]
+        fn test_random_steps_at_bound_match_model() {
+            let (seeds, steps) = if cfg!(miri) {
+                (0..1, 300)
+            } else {
+                (0..60, 1500)
+            };
+
+            for seed in seeds {
+                let mut rng = Rng::with_seed(seed);
+                let mut seq = SBtree::new();
+                let mut model = std::collections::BTreeSet::new();
+                let mut bound = seq.lower_bound_mut();
+
+                for _ in 0..steps {
+                    let current = bound.as_ref().copied().unwrap_or(0);
+
+                    match rng.u32(0..100) {
+                        0..=59 => {
+                            // Mostly close to the bound, sometimes far away.
+                            let value = match rng.u32(0..5) {
+                                0 => rng.i32(-2000..2000),
+                                _ => current + rng.i32(-4..=4),
+                            };
+                            assert_eq!(bound.insert(value).is_none(), model.insert(value));
+                        }
+                        60..=74 => {
+                            let expected = bound.align().is_equals().then_some(current);
+                            assert_eq!(bound.pop(), expected, "seed {seed}");
+                            expected.map(|item| model.remove(&item));
+                        }
+                        75..=87 => bound = bound.next(),
+                        _ => bound = bound.prev(),
+                    }
+                    assert!(bound.seq.iter().eq(model.iter()), "seed {seed}");
+                    let head = bound.seq.data.head_link();
+                    assert_eq!(bound.seq.index.validate(head, true), Ok(()), "seed {seed}");
+                }
+                assert_eq!(seq.len(), model.len());
+            }
         }
 
         #[test]

@@ -13,7 +13,7 @@ macro_rules! bound_impl {
                     _lifetime: PhantomData,
                 }
             }
-            fn value_index(&self) -> Option<usize> {
+            pub(super) fn value_index(&self) -> Option<usize> {
                 if self.seq.is_empty() {
                     return None;
                 }
@@ -89,6 +89,22 @@ impl<'a, T: Ord> SequenceBlockBound<'a, &'a mut SequenceBlock<T>> {
 }
 impl<'a, T: Ord> SequenceBoundMut<T> for SequenceBlockBound<'a, &'a mut SequenceBlock<T>> {
     fn insert(&mut self, value: T) -> Option<T> {
+        if self.seq.is_full() {
+            return Some(value);
+        }
+        if let Some(index) = self.value_index() {
+            let new_index = match self.seq.align_at(index, &value) {
+                SequenceAlignment::None => None,
+                SequenceAlignment::Equal => return Some(value),
+                SequenceAlignment::Lower | SequenceAlignment::LowerHead => Some(index),
+                SequenceAlignment::Upper | SequenceAlignment::UpperTail => Some(index + 1),
+            };
+            if let Some(new_index) = new_index {
+                self.seq.insert_at(new_index, value);
+                self.index = Ok(new_index);
+                return None;
+            }
+        }
         match self.seq.insert(value) {
             Ok(new_bound) => {
                 self.index = new_bound.index;
@@ -193,6 +209,46 @@ impl<T: Ord> SequenceBlock<T> {
         Some(unsafe { self.values[index].assume_init_mut() })
     }
 
+    pub(super) fn get(&self, index: usize) -> Option<&T> {
+        self.values[0..self.len]
+            .get(index)
+            .map(|item| unsafe { item.assume_init_ref() })
+    }
+
+    pub(super) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        self.values[0..self.len]
+            .get_mut(index)
+            .map(|item| unsafe { item.assume_init_mut() })
+    }
+
+    /// Tells whether the value belongs directly before (`Lower`) or after (`Upper`) the index.
+    /// It is `LowerHead` or `UpperTail` at the ends of the block, and `None` if it is further away.
+    pub(super) fn align_at(&self, index: usize, value: &T) -> SequenceAlignment {
+        let Some(current) = self.get(index) else {
+            return SequenceAlignment::None;
+        };
+        match value.cmp(current) {
+            std::cmp::Ordering::Equal => SequenceAlignment::Equal,
+            std::cmp::Ordering::Less if index == 0 => SequenceAlignment::LowerHead,
+            std::cmp::Ordering::Less => match self.get(index - 1) {
+                Some(prev) if value > prev => SequenceAlignment::Lower,
+                _ => SequenceAlignment::None,
+            },
+            std::cmp::Ordering::Greater => match self.get(index + 1) {
+                None => SequenceAlignment::UpperTail,
+                Some(next) if value < next => SequenceAlignment::Upper,
+                _ => SequenceAlignment::None,
+            },
+        }
+    }
+
+    /// The caller must ensure that the block is not full and the order stays the same.
+    pub(super) fn insert_at(&mut self, index: usize, value: T) {
+        self.values[self.len].write(value);
+        self.len += 1;
+        self.values[index..self.len].rotate_right(1);
+    }
+
     #[inline(always)]
     fn last_index(&self) -> usize {
         self.len - 1
@@ -258,9 +314,7 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
         let Err(index) = self.search_by(|item| item.cmp(&value)) else {
             return Err(value);
         };
-        self.values[self.len].write(value);
-        self.len += 1;
-        self.values[index..self.len].rotate_right(1);
+        self.insert_at(index, value);
         Ok(Self::BoundMutType::new(self, Ok(index)))
     }
     fn remove_by<CompareFn>(&mut self, cmp: CompareFn) -> Option<T>
