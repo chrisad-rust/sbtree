@@ -1,7 +1,116 @@
-use super::sequence::{Sequence, SequenceBound};
-use std::{fmt::Debug, mem::MaybeUninit, ops::Div};
+use super::sequence::{Sequence, SequenceAlignment, SequenceBound, SequenceBoundMut};
+use std::{fmt::Debug, marker::PhantomData, mem::MaybeUninit, ops::Div};
 
 pub(super) const BLOCK_SIZE: usize = 32;
+
+macro_rules! bound_impl {
+    ($mode:ty) => {
+        impl<'a, T: Ord> SequenceBlockBound<'a, $mode> {
+            pub(super) fn new(seq: $mode, index: Result<usize, usize>) -> Self {
+                Self {
+                    seq,
+                    index,
+                    _lifetime: PhantomData,
+                }
+            }
+            fn value_index(&self) -> Option<usize> {
+                if self.seq.is_empty() {
+                    return None;
+                }
+                match self.index {
+                    Ok(i) => Some(i),
+                    Err(i) if i == self.seq.len() => Some(i - 1),
+                    Err(i) => Some(i),
+                }
+            }
+        }
+        impl<'a, T: Ord> SequenceBound<T> for SequenceBlockBound<'a, $mode> {
+            type SeqType = SequenceBlock<T>;
+
+            fn align(&self) -> SequenceAlignment {
+                if self.seq.is_empty() {
+                    return SequenceAlignment::None;
+                }
+                match self.index {
+                    Ok(_) => SequenceAlignment::Equal,
+                    Err(0) => SequenceAlignment::LowerHead,
+                    Err(i) if i == self.seq.len => SequenceAlignment::UpperTail,
+                    Err(_) => SequenceAlignment::Lower,
+                }
+            }
+            fn as_ref(&self) -> Option<&T> {
+                let index = self.value_index()?;
+                let value = unsafe { self.seq.values[index].assume_init_ref() };
+                Some(value)
+            }
+            fn next(mut self) -> Self {
+                self.index = match self.index {
+                    Ok(i) if i + 1 < self.seq.len => Ok(i + 1),
+                    Err(i) if i < self.seq.len => Ok(i),
+                    _ => Err(self.seq.len),
+                };
+                self
+            }
+            fn prev(mut self) -> Self {
+                self.index = match self.index {
+                    Ok(0) | Err(0) => Err(0),
+                    Ok(i) | Err(i) => Ok(i - 1),
+                };
+                self
+            }
+        }
+    };
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SequenceBlockBound<'a, Seq> {
+    seq: Seq,
+    pub(super) index: Result<usize, usize>,
+    _lifetime: PhantomData<&'a Seq>,
+}
+
+bound_impl!(&'a SequenceBlock<T>);
+bound_impl!(&'a mut SequenceBlock<T>);
+
+impl<'a, T: Ord> SequenceBlockBound<'a, &'a SequenceBlock<T>> {
+    /// Like `as_ref`, but the value can outlive the bound.
+    pub(super) fn to_ref(&self) -> Option<&'a T> {
+        let index = self.value_index()?;
+        let value = unsafe { self.seq.values[index].assume_init_ref() };
+        Some(value)
+    }
+}
+impl<'a, T: Ord> SequenceBlockBound<'a, &'a mut SequenceBlock<T>> {
+    pub(super) fn as_mut(&mut self) -> Option<&mut T> {
+        let index = self.value_index()?;
+        let value = unsafe { self.seq.values[index].assume_init_mut() };
+        Some(value)
+    }
+}
+impl<'a, T: Ord> SequenceBoundMut<T> for SequenceBlockBound<'a, &'a mut SequenceBlock<T>> {
+    fn insert(&mut self, value: T) -> Option<T> {
+        match self.seq.insert(value) {
+            Ok(new_bound) => {
+                self.index = new_bound.index;
+                None
+            }
+            Err(value) => Some(value),
+        }
+    }
+    fn pop(&mut self) -> Option<T> {
+        if !self.align().is_equals() {
+            return None;
+        }
+        let index = self.index.ok()?;
+
+        self.seq.values[index..self.seq.len].rotate_left(1);
+        self.index = match index {
+            0 => Err(0),
+            _ => Ok(index - 1),
+        };
+        self.seq.pop_upper_bound()
+    }
+}
 
 pub struct SequenceBlock<T: Ord> {
     values: [MaybeUninit<T>; BLOCK_SIZE],
@@ -66,7 +175,7 @@ impl<T: Ord> SequenceBlock<T> {
     where
         CompareFn: Fn(&T) -> std::cmp::Ordering,
     {
-        match (self.lower_bound(), self.upper_bound()) {
+        match (self.lower_bound().as_ref(), self.upper_bound().as_ref()) {
             (Some(first), _) if cmp(first) == std::cmp::Ordering::Greater => {
                 std::cmp::Ordering::Greater
             }
@@ -91,6 +200,14 @@ impl<T: Ord> SequenceBlock<T> {
 }
 impl<T: Ord> Sequence<T> for SequenceBlock<T> {
     type KeyType = T;
+    type BoundType<'a>
+        = SequenceBlockBound<'a, &'a SequenceBlock<T>>
+    where
+        T: 'a;
+    type BoundMutType<'a>
+        = SequenceBlockBound<'a, &'a mut SequenceBlock<T>>
+    where
+        T: 'a;
 
     fn len(&self) -> usize {
         self.len
@@ -98,29 +215,53 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
     fn is_empty(&self) -> bool {
         self.len == 0
     }
-    fn lower_bound(&self) -> Option<&'_ T> {
-        if self.is_empty() {
-            return None;
-        }
-        unsafe { Some(self.values[0].assume_init_ref()) }
+    fn lower_bound(&self) -> Self::BoundType<'_> {
+        Self::BoundType::new(
+            self,
+            match self.is_empty() {
+                true => Err(0),
+                false => Ok(0),
+            },
+        )
     }
-    fn upper_bound(&self) -> Option<&'_ T> {
-        if self.is_empty() {
-            return None;
-        }
-        unsafe { Some(self.values[self.last_index()].assume_init_ref()) }
+    fn lower_bound_mut(&mut self) -> Self::BoundMutType<'_> {
+        Self::BoundMutType::new(
+            self,
+            match self.is_empty() {
+                true => Err(0),
+                false => Ok(0),
+            },
+        )
     }
-    fn insert(&mut self, value: T) -> Option<T> {
+    fn upper_bound(&self) -> Self::BoundType<'_> {
+        Self::BoundType::new(
+            self,
+            match self.is_empty() {
+                true => Err(0),
+                false => Ok(self.last_index()),
+            },
+        )
+    }
+    fn upper_bound_mut(&mut self) -> Self::BoundMutType<'_> {
+        Self::BoundMutType::new(
+            self,
+            match self.is_empty() {
+                true => Err(0),
+                false => Ok(self.last_index()),
+            },
+        )
+    }
+    fn insert(&mut self, value: T) -> Result<Self::BoundMutType<'_>, T> {
         if self.is_full() {
-            return Some(value);
+            return Err(value);
         }
         let Err(index) = self.search_by(|item| item.cmp(&value)) else {
-            return Some(value);
+            return Err(value);
         };
         self.values[self.len].write(value);
         self.len += 1;
         self.values[index..self.len].rotate_right(1);
-        None
+        Ok(Self::BoundMutType::new(self, Ok(index)))
     }
     fn remove_by<CompareFn>(&mut self, cmp: CompareFn) -> Option<T>
     where
@@ -157,22 +298,25 @@ impl<T: Ord> Sequence<T> for SequenceBlock<T> {
         self.len = last;
         Some(hold_value)
     }
-    fn find_bound_by<CompareFn>(&self, cmp: CompareFn) -> SequenceBound<&T>
+    fn find_bound_by<CompareFn>(&self, cmp: CompareFn) -> Self::BoundType<'_>
     where
         CompareFn: Fn(&Self::KeyType) -> std::cmp::Ordering,
     {
         if self.is_empty() {
-            return SequenceBound::None;
+            return Self::BoundType::new(self, Err(0));
         }
-        let stored = |index: usize| unsafe { self.values[index].assume_init_ref() };
-
-        // Without a match, `index` is the position of the first greater value.
-        match self.search_by(cmp) {
-            Ok(index) => SequenceBound::Equal(stored(index)),
-            Err(0) => SequenceBound::LowerHead(stored(0)),
-            Err(index) if index == self.len => SequenceBound::UpperTail(stored(self.last_index())),
-            Err(index) => SequenceBound::Lower(stored(index)),
+        let found = self.search_by(cmp);
+        Self::BoundType::new(self, found)
+    }
+    fn find_bound_mut_by<CompareFn>(&mut self, cmp: CompareFn) -> Self::BoundMutType<'_>
+    where
+        CompareFn: Fn(&Self::KeyType) -> std::cmp::Ordering,
+    {
+        if self.is_empty() {
+            return Self::BoundMutType::new(self, Err(0));
         }
+        let found = self.search_by(cmp);
+        Self::BoundMutType::new(self, found)
     }
     fn clear(&mut self) {
         // Drops the rest if the drop of a value panics.
@@ -338,9 +482,9 @@ mod tests {
             assert_eq!(block.len, BLOCK_SIZE);
             assert!(!block.is_empty());
             assert!(block.is_full());
-            assert_eq!(block.lower_bound().cloned(), Some(0));
-            assert_eq!(block.upper_bound().cloned(), Some(BLOCK_SIZE - 1));
-            assert_eq!(block.insert(500), Some(500));
+            assert_eq!(block.lower_bound().as_ref().cloned(), Some(0));
+            assert_eq!(block.upper_bound().as_ref().cloned(), Some(BLOCK_SIZE - 1));
+            assert_eq!(block.insert(500), Err(500));
             assert!(block.into_iter().eq(0..BLOCK_SIZE));
         }
 
@@ -351,9 +495,9 @@ mod tests {
             assert_eq!(block.len, 1);
             assert!(!block.is_empty());
             assert!(!block.is_full());
-            assert_eq!(block.lower_bound().cloned(), Some(3));
-            assert_eq!(block.upper_bound().cloned(), Some(3));
-            assert_eq!(block.insert(3), Some(3));
+            assert_eq!(block.lower_bound().as_ref().cloned(), Some(3));
+            assert_eq!(block.upper_bound().as_ref().cloned(), Some(3));
+            assert_eq!(block.insert(3), Err(3));
             assert_eq!(block.into_iter().collect::<Vec<i32>>(), vec![3]);
         }
     }
@@ -375,6 +519,24 @@ mod tests {
                     .into_iter()
                     .eq((0..BLOCK_SIZE).filter(|item| *item != middle))
             );
+        }
+
+        #[test]
+        fn test_pop_at_bound() {
+            let mut block: SequenceBlock<i32> = [1, 2, 3].into_iter().collect();
+            let mut bound = block.find_bound_mut(&2);
+
+            assert_eq!(bound.pop(), Some(2));
+            assert_eq!(bound.as_ref(), Some(&1));
+            assert_eq!(bound.pop(), Some(1));
+            assert_eq!(bound.align(), SequenceAlignment::LowerHead);
+            assert_eq!(bound.as_ref(), Some(&3));
+            assert_eq!(bound.pop(), None);
+
+            let mut bound = bound.next();
+            assert_eq!(bound.pop(), Some(3));
+            assert_eq!(bound.align(), SequenceAlignment::None);
+            assert!(block.is_empty());
         }
 
         #[test]
@@ -406,18 +568,54 @@ mod tests {
         use super::*;
 
         #[test]
+        fn test_walk_and_turn_at_the_ends() {
+            let block: SequenceBlock<i32> = [1, 2, 3].into_iter().collect();
+            let place = |bound: &SequenceBlockBound<'_, &SequenceBlock<i32>>| {
+                (bound.align(), bound.as_ref().copied())
+            };
+            let mut bound = block.lower_bound();
+
+            for value in 1..=3 {
+                assert_eq!(place(&bound), (SequenceAlignment::Equal, Some(value)));
+                bound = bound.next();
+            }
+            assert_eq!(place(&bound), (SequenceAlignment::UpperTail, Some(3)));
+            bound = bound.next().prev();
+
+            for value in (1..=3).rev() {
+                assert_eq!(place(&bound), (SequenceAlignment::Equal, Some(value)));
+                bound = bound.prev();
+            }
+            assert_eq!(place(&bound), (SequenceAlignment::LowerHead, Some(1)));
+            bound = bound.prev().next();
+            assert_eq!(place(&bound), (SequenceAlignment::Equal, Some(1)));
+        }
+
+        #[test]
+        fn test_insert_at_bound_stops_if_full() {
+            let mut block: SequenceBlock<usize> = (1..BLOCK_SIZE).collect();
+            let mut bound = block.lower_bound_mut();
+
+            assert_eq!(bound.insert(1), Some(1));
+            assert_eq!(bound.insert(BLOCK_SIZE), None);
+            assert_eq!(bound.as_ref(), Some(&BLOCK_SIZE));
+            assert_eq!(bound.insert(0), Some(0));
+            assert_eq!(bound.as_ref(), Some(&BLOCK_SIZE));
+        }
+
+        #[test]
         fn test_find_bound() {
             let empty_block = SequenceBlock::<i32>::new();
 
-            assert_eq!(empty_block.find_bound(&0), SequenceBound::None);
+            assert_eq!(empty_block.find_bound(&0).align(), SequenceAlignment::None);
 
             let block: SequenceBlock<i32> = [0, 50, -50].into_iter().collect();
 
-            assert_eq!(block.find_bound(&0), SequenceBound::Equal(&0));
-            assert_eq!(block.find_bound(&-100), SequenceBound::LowerHead(&-50));
-            assert_eq!(block.find_bound(&100), SequenceBound::UpperTail(&50));
-            assert_eq!(block.find_bound(&-10), SequenceBound::Lower(&0));
-            assert_eq!(block.find_bound(&10), SequenceBound::Lower(&50));
+            assert_eq!(block.find_bound(&0).as_ref(), Some(&0));
+            assert_eq!(block.find_bound(&-100).as_ref(), Some(&-50));
+            assert_eq!(block.find_bound(&100).as_ref(), Some(&50));
+            assert_eq!(block.find_bound(&-10).as_ref(), Some(&0));
+            assert_eq!(block.find_bound(&10).as_ref(), Some(&50));
         }
 
         #[test]
@@ -575,12 +773,12 @@ mod tests {
             let mut seq = SequenceBlock::new();
 
             for value in 0..6 {
-                assert!(seq.insert(Bomb(value)).is_none());
+                assert!(seq.insert(Bomb(value)).is_ok());
             }
             assert!(catch_unwind(AssertUnwindSafe(|| seq.clear())).is_err());
             assert_eq!((DROPS.get(), seq.len(), seq.is_empty()), (6, 0, true));
 
-            assert!(seq.insert(Bomb(1)).is_none());
+            assert!(seq.insert(Bomb(1)).is_ok());
             assert_eq!(seq.len(), 1);
         }
     }

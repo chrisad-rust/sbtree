@@ -1,7 +1,7 @@
 // Miri checks the `unsafe` code but is very slow, so the big tests use smaller sizes for it:
 // cargo +nightly miri test
 use fastrand::Rng;
-use sbtree::{AsSequenceMut, SBtreeSet, Sequence, SequenceBound};
+use sbtree::{AsSequenceMut, SBtreeSet, Sequence, SequenceAlignment, SequenceBound};
 use std::{collections::BTreeSet, hash::Hash};
 
 fn key(value: u32) -> String {
@@ -82,14 +82,19 @@ mod api {
     #[test]
     fn test_sequence_trait_works_on_the_set() {
         fn fill<S: Sequence<i32, KeyType = i32>>(seq: &mut S) {
-            assert_eq!(seq.insert(2), None);
-            assert_eq!(seq.insert(2), Some(2));
-            assert_eq!(seq.insert(4), None);
-            assert_eq!(seq.find_bound(&3), SequenceBound::Lower(&4));
-            assert_eq!(
-                seq.find_bound_by(|item| item.cmp(&2)),
-                SequenceBound::Equal(&2)
-            );
+            assert!(seq.insert(2).is_ok());
+            assert_eq!(seq.insert(2).err(), Some(2));
+            assert!(seq.insert(4).is_ok());
+
+            {
+                let bound = seq.find_bound(&3);
+                assert_eq!(bound.align(), SequenceAlignment::Lower);
+                assert_eq!(bound.as_ref(), Some(&4));
+
+                let bound = seq.find_bound_by(|item| item.cmp(&2));
+                assert_eq!(bound.align(), SequenceAlignment::Equal);
+                assert_eq!(bound.as_ref(), Some(&2));
+            }
             assert_eq!(seq.remove(&3), None);
             assert_eq!(seq.remove_by(|item| item.cmp(&2)), Some(2));
         }

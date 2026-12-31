@@ -5,11 +5,152 @@ mod sequence_block;
 mod sequence_list;
 
 use index_layer::{LayeredIndex, SequenceChangeAction};
-pub use sequence::{AsSequence, AsSequenceMut, Sequence, SequenceBound};
-use sequence_block::{SequenceBlock, SequenceBlockIter, SequenceBlockIterMut};
+pub use sequence::{
+    AsSequence, AsSequenceMut, Sequence, SequenceAlignment, SequenceBound, SequenceBoundMut,
+};
+use sequence_block::{SequenceBlock, SequenceBlockBound, SequenceBlockIter, SequenceBlockIterMut};
 use sequence_list::{SequenceList, SequenceListIntoIter, SequenceListIter, SequenceListIterMut};
 
 use crate::sbtree::link_node::NodeLink;
+use std::marker::PhantomData;
+
+type BlockLink<T> = NodeLink<SequenceBlock<T>>;
+type BlockBound<'a, T> = SequenceBlockBound<'a, &'a SequenceBlock<T>>;
+type BlockBoundMut<'a, T> = SequenceBlockBound<'a, &'a mut SequenceBlock<T>>;
+
+macro_rules! bound_impl {
+    ($mode:ty) => {
+        impl<'a, T: Ord> SBtreeBound<'a, T, $mode> {
+            fn new(seq: $mode, current: BlockLink<T>, index: Result<usize, usize>) -> Self {
+                Self {
+                    seq,
+                    current,
+                    index,
+                    _lifetime: PhantomData,
+                }
+            }
+            fn block_bound(&self) -> Option<BlockBound<'_, T>> {
+                let node = self.current.as_ref()?;
+                Some(BlockBound::new(&node.value, self.index))
+            }
+        }
+        impl<'a, T: Ord> SequenceBound<T> for SBtreeBound<'a, T, $mode> {
+            type SeqType = SBtree<T>;
+
+            fn align(&self) -> SequenceAlignment {
+                let (Some(node), Some(bound)) = (self.current.as_ref(), self.block_bound()) else {
+                    return SequenceAlignment::None;
+                };
+                // The ends of a block are only the ends of the tree if no other block follows.
+                match bound.align() {
+                    SequenceAlignment::LowerHead if !node.prev.is_empty() => {
+                        SequenceAlignment::Lower
+                    }
+                    SequenceAlignment::UpperTail if !node.next.is_empty() => {
+                        SequenceAlignment::Upper
+                    }
+                    align => align,
+                }
+            }
+            fn as_ref(&self) -> Option<&T> {
+                self.block_bound()?.to_ref()
+            }
+            fn next(mut self) -> Self {
+                let Some(bound) = self.block_bound().map(|item| item.next()) else {
+                    return self;
+                };
+                let (index, is_after) = (bound.index, bound.align().is_after());
+
+                (self.current, self.index) = match self.current.get_next() {
+                    Some(link) if is_after => (link, Ok(0)),
+                    _ => (self.current, index),
+                };
+                self
+            }
+            fn prev(mut self) -> Self {
+                let Some(bound) = self.block_bound().map(|item| item.prev()) else {
+                    return self;
+                };
+                let (index, is_before) = (bound.index, bound.align().is_before());
+
+                (self.current, self.index) = match self.current.get_prev() {
+                    Some(link) if is_before => last_value(link),
+                    _ => (self.current, index),
+                };
+                self
+            }
+        }
+    };
+}
+
+/// The place of the last value in the block.
+fn last_value<T: Ord>(link: BlockLink<T>) -> (BlockLink<T>, Result<usize, usize>) {
+    let index = link
+        .as_ref()
+        .map_or(Err(0), |node| node.value.upper_bound().index);
+    (link, index)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SBtreeBound<'a, T: Ord, Seq> {
+    seq: Seq,
+    current: BlockLink<T>,
+    // Place of the value in the current block.
+    index: Result<usize, usize>,
+    _lifetime: PhantomData<&'a Seq>,
+}
+
+bound_impl!(&'a SBtree<T>);
+bound_impl!(&'a mut SBtree<T>);
+
+impl<'a, T: Ord> SBtreeBound<'a, T, &'a SBtree<T>> {
+    /// Like `as_ref`, but the value can outlive the bound.
+    pub(crate) fn to_ref(&self) -> Option<&'a T> {
+        let node = self.current.as_ref()?;
+        BlockBound::new(&node.value, self.index).to_ref()
+    }
+}
+impl<'a, T: Ord> SequenceBoundMut<T> for SBtreeBound<'a, T, &'a mut SBtree<T>> {
+    fn insert(&mut self, value: T) -> Option<T> {
+        match self.seq.insert(value) {
+            Ok(new_bound) => {
+                self.current = new_bound.current;
+                self.index = new_bound.index;
+                None
+            }
+            Err(value) => Some(value),
+        }
+    }
+    fn pop(&mut self) -> Option<T> {
+        if !self.align().is_equals() {
+            return None;
+        }
+        let prev = self.current.get_prev();
+        let node = self.current.as_mut()?;
+
+        let removed = if node.value.len() > 1 {
+            let mut bound = BlockBoundMut::new(&mut node.value, self.index);
+            let removed = bound.pop();
+            self.index = bound.index;
+            removed
+        } else {
+            let block = self.seq.remove_block(self.current.clone());
+            self.current = self.seq.data.head_link().clone();
+            self.index = Err(0);
+            block.and_then(|mut item| item.pop_lower_bound())
+        };
+        // The first value of the block is gone, so the previous one is in the block before.
+        if self.index == Err(0)
+            && let Some(link) = prev
+        {
+            (self.current, self.index) = last_value(link);
+        }
+        if removed.is_some() {
+            self.seq.len -= 1;
+        }
+        removed
+    }
+}
 
 #[derive(Debug)]
 pub struct SBtree<T: Ord> {
@@ -48,35 +189,71 @@ impl<T: Ord> SBtree<T> {
     where
         CompareFn: Fn(&T) -> std::cmp::Ordering,
     {
-        let data_bound = self.find_by(&cmp);
-        let SequenceBound::Equal(mut link) = data_bound else {
+        let (SequenceAlignment::Equal, mut link) = self.find_by(&cmp) else {
             return None;
         };
         link.as_mut()?.value.get_mut_by(&cmp)
     }
-    fn find_by<CompareFn>(&self, cmp: &CompareFn) -> SequenceBound<NodeLink<SequenceBlock<T>>>
+    fn find_by<CompareFn>(&self, cmp: &CompareFn) -> (SequenceAlignment, BlockLink<T>)
     where
         CompareFn: Fn(&T) -> std::cmp::Ordering,
     {
-        if self
-            .upper_bound()
-            .is_some_and(|last| cmp(last) == std::cmp::Ordering::Less)
-        {
-            SequenceBound::UpperTail(self.data.tail_link().clone())
-        } else if self
-            .lower_bound()
-            .is_some_and(|first| cmp(first) == std::cmp::Ordering::Greater)
-        {
-            SequenceBound::LowerHead(self.data.head_link().clone())
+        let (head, tail) = (self.data.head_link(), self.data.tail_link());
+
+        if tail.as_ref().is_some_and(|node| {
+            let last = node.value.upper_bound();
+            last.to_ref().is_some_and(|item| cmp(item).is_lt())
+        }) {
+            (SequenceAlignment::UpperTail, tail.clone())
+        } else if head.as_ref().is_some_and(|node| {
+            let first = node.value.lower_bound();
+            first.to_ref().is_some_and(|item| cmp(item).is_gt())
+        }) {
+            (SequenceAlignment::LowerHead, head.clone())
         } else {
-            let index_bounds = self.index.find_bound_by(cmp);
-            self.data.find_from_bound(
-                index_bounds
-                    .map(|item| item.bound)
-                    .unwrap_or(SequenceBound::None),
-                |item| item.locate_by(cmp),
-            )
+            let index_bound = self
+                .index
+                .find_bound_by(cmp)
+                .map_or((SequenceAlignment::None, NodeLink::new()), |item| {
+                    item.bound
+                });
+            self.data
+                .find_from_bound(index_bound, |item| item.locate_by(cmp))
         }
+    }
+    /// Like `find_by`, but returns the place in the block.
+    fn find_value_by<CompareFn>(&self, cmp: &CompareFn) -> (BlockLink<T>, Result<usize, usize>)
+    where
+        CompareFn: Fn(&T) -> std::cmp::Ordering,
+    {
+        let (_, link) = self.find_by(cmp);
+        let index = link
+            .as_ref()
+            .map_or(Err(0), |node| node.value.find_bound_by(cmp).index);
+        (link, index)
+    }
+    fn insert_block(
+        &mut self,
+        bound: (SequenceAlignment, BlockLink<T>),
+        block: SequenceBlock<T>,
+    ) -> BlockLink<T> {
+        let (rejected, link) = self.data.insert_at_bound(bound, block);
+        debug_assert!(rejected.is_none(), "Failed to insert without data loss!");
+
+        self.index.rebalance(
+            self.data.head_link(),
+            &SequenceChangeAction::Added(link.clone()),
+            self.data.len(),
+        );
+        link
+    }
+    fn remove_block(&mut self, link: BlockLink<T>) -> Option<SequenceBlock<T>> {
+        self.index.rebalance(
+            self.data.head_link(),
+            &SequenceChangeAction::Removed(link.clone()),
+            self.data.len(),
+        );
+        self.data.remove_at_bound((SequenceAlignment::Equal, link))
     }
 }
 // SAFETY: The tree owns all its nodes, the links never leave it and `&self` never changes a node.
@@ -84,6 +261,14 @@ unsafe impl<T: Ord + Send> Send for SBtree<T> {}
 unsafe impl<T: Ord + Sync> Sync for SBtree<T> {}
 impl<T: Ord> Sequence<T> for SBtree<T> {
     type KeyType = T;
+    type BoundType<'a>
+        = SBtreeBound<'a, T, &'a Self>
+    where
+        T: 'a;
+    type BoundMutType<'a>
+        = SBtreeBound<'a, T, &'a mut Self>
+    where
+        T: 'a;
 
     fn len(&self) -> usize {
         self.len
@@ -91,141 +276,85 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
     fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
-    fn lower_bound(&self) -> Option<&'_ T> {
-        self.data.lower_bound().and_then(|item| item.lower_bound())
+    fn lower_bound(&self) -> Self::BoundType<'_> {
+        Self::BoundType::new(self, self.data.head_link().clone(), Ok(0))
     }
-    fn upper_bound(&self) -> Option<&'_ T> {
-        self.data.upper_bound().and_then(|item| item.upper_bound())
+    fn lower_bound_mut(&mut self) -> Self::BoundMutType<'_> {
+        let link = self.data.head_link().clone();
+        Self::BoundMutType::new(self, link, Ok(0))
     }
-    fn insert(&mut self, value: T) -> Option<T> {
+    fn upper_bound(&self) -> Self::BoundType<'_> {
+        let (link, index) = last_value(self.data.tail_link().clone());
+        Self::BoundType::new(self, link, index)
+    }
+    fn upper_bound_mut(&mut self) -> Self::BoundMutType<'_> {
+        let (link, index) = last_value(self.data.tail_link().clone());
+        Self::BoundMutType::new(self, link, index)
+    }
+    fn insert(&mut self, value: T) -> Result<Self::BoundMutType<'_>, T> {
         if self.is_empty() {
-            let (insert_result, _) = self
-                .data
-                .insert_at_bound(SequenceBound::None, SequenceBlock::from(vec![value]));
-
-            if let Some(block) = insert_result {
-                return block.into_iter().next();
-            }
-            self.len = 1;
-            return None;
-        }
-        let bound_cmp = |item: &T| item.cmp(&value);
-        let mut data_bound = self.find_by(&bound_cmp);
-        let insert_new_block = match &mut data_bound {
-            SequenceBound::None => return Some(value),
-            SequenceBound::Equal(link) => match link.as_mut() {
-                Some(node) => match node.value.is_full() {
-                    true => {
-                        if matches!(node.value.find_bound(&value), SequenceBound::Equal(_)) {
-                            return Some(value);
-                        }
-                        let mut new_block = node.value.split_off_upper();
-                        let insert_result = match new_block.find_bound(&value) {
-                            SequenceBound::None
-                            | SequenceBound::Equal(_)
-                            | SequenceBound::LowerHead(_) => node.value.insert(value),
-                            SequenceBound::Lower(_)
-                            | SequenceBound::Upper(_)
-                            | SequenceBound::UpperTail(_) => new_block.insert(value),
-                        };
-                        debug_assert!(
-                            insert_result.is_none(),
-                            "Failed to insert without data loss!"
-                        );
-                        Some(new_block)
-                    }
-                    false => {
-                        if let Some(value) = node.value.insert(value) {
-                            return Some(value);
-                        }
-                        None
-                    }
-                },
-                None => return Some(value),
-            },
-            SequenceBound::Upper(link) | SequenceBound::UpperTail(link) => match link.as_mut() {
-                Some(node) => match (node.value.is_full(), node.next.as_mut()) {
-                    (false, Some(_)) | (false, None) => {
-                        if let Some(value) = node.value.insert(value) {
-                            return Some(value);
-                        }
-                        None
-                    }
-                    (true, Some(next_node)) => {
-                        if next_node.value.is_full() {
-                            Some(SequenceBlock::from(vec![value]))
-                        } else {
-                            if let Some(value) = next_node.value.insert(value) {
-                                return Some(value);
-                            }
-                            None
-                        }
-                    }
-                    (true, None) => Some(SequenceBlock::from(vec![value])),
-                },
-                None => return Some(value),
-            },
-            SequenceBound::Lower(link) | SequenceBound::LowerHead(link) => match link.as_mut() {
-                Some(node) => match (node.value.is_full(), node.prev.as_mut()) {
-                    (false, Some(_)) | (false, None) => {
-                        if let Some(value) = node.value.insert(value) {
-                            return Some(value);
-                        }
-                        None
-                    }
-                    (true, Some(prev_node)) => {
-                        if prev_node.value.is_full() {
-                            Some(SequenceBlock::from(vec![value]))
-                        } else {
-                            if let Some(value) = prev_node.value.insert(value) {
-                                return Some(value);
-                            }
-                            None
-                        }
-                    }
-                    (true, None) => Some(SequenceBlock::from(vec![value])),
-                },
-                None => return Some(value),
-            },
-        };
-        if let Some(new_block) = insert_new_block {
-            let insert_bound = match data_bound {
-                SequenceBound::Equal(link) => SequenceBound::Upper(link),
-                bound => bound,
-            };
-            let (insert_result, new_link) = self.data.insert_at_bound(insert_bound, new_block);
-
-            if let Some(block) = insert_result {
-                return block.into_iter().next();
-            }
-            self.index.rebalance(
-                self.data.head_link(),
-                &SequenceChangeAction::Added(new_link),
-                self.data.len(),
+            let (_, link) = self.data.insert_at_bound(
+                (SequenceAlignment::None, NodeLink::new()),
+                SequenceBlock::from(vec![value]),
             );
+            self.len = 1;
+            return Ok(Self::BoundMutType::new(self, link, Ok(0)));
         }
+        let (align, mut link) = self.find_by(&|item: &T| item.cmp(&value));
+        let Some(node) = link.as_mut() else {
+            return Err(value);
+        };
+        // The block with space for the value.
+        let mut target = if !node.value.is_full() {
+            link
+        } else {
+            let neighbour = match align {
+                SequenceAlignment::None => return Err(value),
+                SequenceAlignment::Equal => {
+                    if node.value.find_bound(&value).align().is_equals() {
+                        return Err(value);
+                    }
+                    let upper = node.value.split_off_upper();
+                    let upper_link =
+                        self.insert_block((SequenceAlignment::Upper, link.clone()), upper);
+                    let is_lower = upper_link
+                        .as_ref()
+                        .is_some_and(|node| node.value.locate_by(|item| item.cmp(&value)).is_gt());
+
+                    match is_lower {
+                        true => link.clone(),
+                        false => upper_link,
+                    }
+                }
+                SequenceAlignment::Upper | SequenceAlignment::UpperTail => node.next.clone(),
+                SequenceAlignment::Lower | SequenceAlignment::LowerHead => node.prev.clone(),
+            };
+            if neighbour.as_ref().is_none_or(|node| node.value.is_full()) {
+                let link = self.insert_block((align, link), SequenceBlock::from(vec![value]));
+                self.len += 1;
+                return Ok(Self::BoundMutType::new(self, link, Ok(0)));
+            }
+            neighbour
+        };
+        let Some(node) = target.as_mut() else {
+            return Err(value);
+        };
+        let index = node.value.insert(value)?.index;
         self.len += 1;
-        None
+        Ok(Self::BoundMutType::new(self, target, index))
     }
 
     fn remove_by<CompareFn>(&mut self, cmp: CompareFn) -> Option<T>
     where
         CompareFn: Fn(&Self::KeyType) -> std::cmp::Ordering,
     {
-        let data_bound = self.find_by(&cmp);
-        let SequenceBound::Equal(mut link) = data_bound else {
+        let (SequenceAlignment::Equal, mut link) = self.find_by(&cmp) else {
             return None;
         };
         let remove_block = link.as_ref().is_some_and(|item| item.value.len() == 1);
 
         let removed = if remove_block {
-            self.index.rebalance(
-                self.data.head_link(),
-                &SequenceChangeAction::Removed(link.clone()),
-                self.data.len(),
-            );
-            self.data
-                .remove_at_bound(SequenceBound::Equal(link))
+            self.remove_block(link)
                 .and_then(|mut item| item.remove_by(&cmp))
         } else {
             link.as_mut().and_then(|item| item.value.remove_by(&cmp))
@@ -240,6 +369,7 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
         let remove_block = self
             .data
             .lower_bound()
+            .as_ref()
             .is_some_and(|block| block.len() == 1);
 
         if remove_block {
@@ -271,6 +401,7 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
         let remove_block = self
             .data
             .upper_bound()
+            .as_ref()
             .is_some_and(|block| block.len() == 1);
 
         if remove_block {
@@ -298,16 +429,19 @@ impl<T: Ord> Sequence<T> for SBtree<T> {
         removed
     }
 
-    fn find_bound_by<CompareFn>(&self, cmp: CompareFn) -> SequenceBound<&T>
+    fn find_bound_by<CompareFn>(&self, cmp: CompareFn) -> Self::BoundType<'_>
     where
         CompareFn: Fn(&Self::KeyType) -> std::cmp::Ordering,
     {
-        let data_bound = self.find_by(&cmp);
-
-        data_bound
-            .value()
-            .and_then(|item| item.as_ref())
-            .map_or(SequenceBound::None, |item| item.value.find_bound_by(&cmp))
+        let (link, index) = self.find_value_by(&cmp);
+        Self::BoundType::new(self, link, index)
+    }
+    fn find_bound_mut_by<CompareFn>(&mut self, cmp: CompareFn) -> Self::BoundMutType<'_>
+    where
+        CompareFn: Fn(&Self::KeyType) -> std::cmp::Ordering,
+    {
+        let (link, index) = self.find_value_by(&cmp);
+        Self::BoundMutType::new(self, link, index)
     }
     fn clear(&mut self) {
         drop(std::mem::take(self));
@@ -528,6 +662,11 @@ mod tests {
         }
     }
 
+    fn found<'a>(seq: &'a SBtree<i32>, value: &i32) -> (SequenceAlignment, Option<&'a i32>) {
+        let bound = seq.find_bound(value);
+        (bound.align(), bound.to_ref())
+    }
+
     mod insert {
         use super::*;
         use crate::sbtree::sequence_block::BLOCK_SIZE;
@@ -542,27 +681,27 @@ mod tests {
         fn test_insert() {
             let mut seq = SBtree::new();
 
-            assert_eq!(seq.insert(10), None);
-            assert_eq!(seq.lower_bound(), Some(&10));
-            assert_eq!(seq.upper_bound(), Some(&10));
-            assert_eq!(seq.find_bound(&5), SequenceBound::LowerHead(&10));
-            assert_eq!(seq.insert(5), None);
-            assert_eq!(seq.lower_bound(), Some(&5));
-            assert_eq!(seq.upper_bound(), Some(&10));
-            assert_eq!(seq.find_bound(&15), SequenceBound::UpperTail(&10));
-            assert_eq!(seq.insert(15), None);
-            assert_eq!(seq.lower_bound(), Some(&5));
-            assert_eq!(seq.upper_bound(), Some(&15));
-            assert_eq!(seq.find_bound(&7), SequenceBound::Lower(&10));
-            assert_eq!(seq.insert(7), None);
-            assert_eq!(seq.lower_bound(), Some(&5));
-            assert_eq!(seq.upper_bound(), Some(&15));
-            assert_eq!(seq.find_bound(&12), SequenceBound::Lower(&15));
-            assert_eq!(seq.insert(12), None);
-            assert_eq!(seq.lower_bound(), Some(&5));
-            assert_eq!(seq.upper_bound(), Some(&15));
-            assert_eq!(seq.find_bound(&10), SequenceBound::Equal(&10));
-            assert_eq!(seq.insert(10), Some(10));
+            assert!(seq.insert(10).is_ok());
+            assert_eq!(seq.lower_bound().as_ref(), Some(&10));
+            assert_eq!(seq.upper_bound().as_ref(), Some(&10));
+            assert_eq!(found(&seq, &5), (SequenceAlignment::LowerHead, Some(&10)));
+            assert!(seq.insert(5).is_ok());
+            assert_eq!(seq.lower_bound().as_ref(), Some(&5));
+            assert_eq!(seq.upper_bound().as_ref(), Some(&10));
+            assert_eq!(found(&seq, &15), (SequenceAlignment::UpperTail, Some(&10)));
+            assert!(seq.insert(15).is_ok());
+            assert_eq!(seq.lower_bound().as_ref(), Some(&5));
+            assert_eq!(seq.upper_bound().as_ref(), Some(&15));
+            assert_eq!(found(&seq, &7), (SequenceAlignment::Lower, Some(&10)));
+            assert!(seq.insert(7).is_ok());
+            assert_eq!(seq.lower_bound().as_ref(), Some(&5));
+            assert_eq!(seq.upper_bound().as_ref(), Some(&15));
+            assert_eq!(found(&seq, &12), (SequenceAlignment::Lower, Some(&15)));
+            assert!(seq.insert(12).is_ok());
+            assert_eq!(seq.lower_bound().as_ref(), Some(&5));
+            assert_eq!(seq.upper_bound().as_ref(), Some(&15));
+            assert_eq!(found(&seq, &10), (SequenceAlignment::Equal, Some(&10)));
+            assert_eq!(seq.insert(10).err(), Some(10));
             assert_eq!(seq.len(), 5);
             assert_eq!(seq, SBtree::from(vec![5, 7, 10, 12, 15]));
         }
@@ -573,9 +712,9 @@ mod tests {
 
             assert_eq!(seq.len(), 1);
             assert!(!seq.is_empty());
-            assert_eq!(seq.lower_bound().cloned(), Some(3));
-            assert_eq!(seq.upper_bound().cloned(), Some(3));
-            assert_eq!(seq.insert(3), Some(3));
+            assert_eq!(seq.lower_bound().as_ref().cloned(), Some(3));
+            assert_eq!(seq.upper_bound().as_ref().cloned(), Some(3));
+            assert_eq!(seq.insert(3).err(), Some(3));
             assert_eq!(seq.into_iter().collect::<Vec<i32>>(), vec![3]);
         }
 
@@ -590,7 +729,7 @@ mod tests {
             }
             assert_eq!(block_sizes(&seq), [SIZE - SIZE / 2, SIZE]);
 
-            assert_eq!(seq.insert(2 * SIZE), None);
+            assert!(seq.insert(2 * SIZE).is_ok());
             assert_eq!(block_sizes(&seq), [SIZE - SIZE / 2, SIZE, 1]);
             assert!(seq.into_iter().eq(SIZE / 2..=2 * SIZE));
         }
@@ -600,7 +739,7 @@ mod tests {
             let mut seq: SBtree<i32> = (0..SIZE).collect();
 
             for duplicate in 0..SIZE {
-                assert_eq!(seq.insert(duplicate), Some(duplicate));
+                assert_eq!(seq.insert(duplicate).err(), Some(duplicate));
                 assert_eq!(block_sizes(&seq), [SIZE]);
             }
             assert!(seq.into_iter().eq(0..SIZE));
@@ -616,7 +755,7 @@ mod tests {
 
                 // Make room for one value.
                 assert_eq!(seq.remove(&(first + 2)), Some(first + 2));
-                assert_eq!(seq.insert(first + 1), None);
+                assert!(seq.insert(first + 1).is_ok());
                 assert_eq!(block_sizes(&seq), [SIZE; 4]);
                 assert_eq!(seq.blocks()[block as usize][1], &(first + 1));
                 assert!(seq.iter().is_sorted());
@@ -630,10 +769,13 @@ mod tests {
                 let value = (SIZE + gap) * 2 + 1;
                 let mut seq: SBtree<i32> = (0..2 * SIZE).map(|i| i * 2).collect();
 
-                assert_eq!(seq.insert(value), None);
+                assert!(seq.insert(value).is_ok());
                 assert_eq!(seq.blocks().len(), 3);
                 assert_eq!(seq.len(), 2 * BLOCK_SIZE + 1);
-                assert_eq!(seq.find_bound(&value), SequenceBound::Equal(&value));
+                assert_eq!(
+                    found(&seq, &value),
+                    (SequenceAlignment::Equal, Some(&value))
+                );
                 assert!(seq.iter().is_sorted());
             }
         }
@@ -693,15 +835,21 @@ mod tests {
         fn test_find_bound() {
             let empty_block = SBtree::<i32>::new();
 
-            assert_eq!(empty_block.find_bound(&0), SequenceBound::None);
+            assert_eq!(empty_block.find_bound(&0).align(), SequenceAlignment::None);
 
             let block: SBtree<i32> = [0, 50, -50].into_iter().collect();
 
-            assert_eq!(block.find_bound(&0), SequenceBound::Equal(&0));
-            assert_eq!(block.find_bound(&-100), SequenceBound::LowerHead(&-50));
-            assert_eq!(block.find_bound(&100), SequenceBound::UpperTail(&50));
-            assert_eq!(block.find_bound(&-10), SequenceBound::Lower(&0));
-            assert_eq!(block.find_bound(&10), SequenceBound::Lower(&50));
+            assert_eq!(found(&block, &0), (SequenceAlignment::Equal, Some(&0)));
+            assert_eq!(
+                found(&block, &-100),
+                (SequenceAlignment::LowerHead, Some(&-50))
+            );
+            assert_eq!(
+                found(&block, &100),
+                (SequenceAlignment::UpperTail, Some(&50))
+            );
+            assert_eq!(found(&block, &-10), (SequenceAlignment::Lower, Some(&0)));
+            assert_eq!(found(&block, &10), (SequenceAlignment::Lower, Some(&50)));
         }
 
         #[test]
@@ -749,6 +897,122 @@ mod tests {
         }
     }
 
+    mod bound {
+        use super::*;
+        use crate::sbtree::sequence_block::BLOCK_SIZE;
+
+        const LEN: i32 = 3 * BLOCK_SIZE as i32;
+
+        #[test]
+        fn test_walk_over_all_blocks() {
+            let seq: SBtree<i32> = (0..LEN).collect();
+            assert_eq!(seq.blocks().len(), 3);
+
+            let mut bound = seq.lower_bound();
+            for value in 0..LEN {
+                assert_eq!(bound.align(), SequenceAlignment::Equal);
+                assert_eq!(bound.as_ref(), Some(&value));
+                bound = bound.next();
+            }
+            assert_eq!(bound.align(), SequenceAlignment::UpperTail);
+            assert_eq!(bound.as_ref(), Some(&(LEN - 1)));
+
+            bound = bound.next().prev();
+            for value in (0..LEN).rev() {
+                assert_eq!(bound.align(), SequenceAlignment::Equal);
+                assert_eq!(bound.as_ref(), Some(&value));
+                bound = bound.prev();
+            }
+            assert_eq!(bound.align(), SequenceAlignment::LowerHead);
+            assert_eq!(bound.as_ref(), Some(&0));
+
+            bound = bound.prev().next();
+            assert_eq!(bound.align(), SequenceAlignment::Equal);
+            assert_eq!(bound.as_ref(), Some(&0));
+        }
+
+        #[test]
+        fn test_walk_from_a_missing_value() {
+            let seq: SBtree<i32> = (0..LEN).map(|i| i * 2).collect();
+
+            for value in 0..LEN - 1 {
+                let missing = value * 2 + 1;
+                let (next, prev) = (missing + 1, missing - 1);
+                assert_eq!(seq.find_bound(&missing).next().as_ref(), Some(&next));
+                assert_eq!(seq.find_bound(&missing).prev().as_ref(), Some(&prev));
+            }
+        }
+
+        #[test]
+        fn test_only_the_ends_of_the_tree_are_head_and_tail() {
+            let seq: SBtree<i32> = (0..LEN).map(|i| i * 2).collect();
+
+            assert_eq!(found(&seq, &-1), (SequenceAlignment::LowerHead, Some(&0)));
+            for value in 0..LEN - 1 {
+                let next = (value + 1) * 2;
+                let expected = (SequenceAlignment::Lower, Some(&next));
+                assert_eq!(found(&seq, &(next - 1)), expected);
+            }
+            let last = (LEN - 1) * 2;
+            let expected = (SequenceAlignment::UpperTail, Some(&last));
+            assert_eq!(found(&seq, &(last + 1)), expected);
+        }
+
+        #[test]
+        fn test_empty() {
+            let mut seq = SBtree::<i32>::new();
+
+            assert_eq!(seq.lower_bound().align(), SequenceAlignment::None);
+            assert_eq!(seq.upper_bound().next().prev().as_ref(), None);
+            assert_eq!(seq.lower_bound_mut().pop(), None);
+
+            let mut bound = seq.upper_bound_mut();
+            assert_eq!(bound.insert(1), None);
+            assert_eq!(bound.align(), SequenceAlignment::Equal);
+            assert_eq!(bound.pop(), Some(1));
+            assert_eq!(bound.align(), SequenceAlignment::None);
+            assert!(seq.is_empty());
+        }
+
+        #[test]
+        fn test_insert_returns_the_place_of_the_value() {
+            let mut rng = Rng::with_seed(3);
+            let mut values: Vec<i32> = (0..if cfg!(miri) { 150 } else { 2000 }).collect();
+            let mut seq = SBtree::new();
+
+            rng.shuffle(&mut values);
+            for value in &values {
+                let bound = seq.insert(*value).unwrap();
+                assert_eq!(bound.align(), SequenceAlignment::Equal);
+                assert_eq!(bound.as_ref(), Some(value));
+            }
+
+            let mut bound = seq.lower_bound_mut();
+            assert_eq!(bound.insert(5), Some(5));
+            assert_eq!(bound.as_ref(), Some(&0));
+            assert_eq!(bound.insert(-1), None);
+            assert_eq!(bound.as_ref(), Some(&-1));
+        }
+
+        #[test]
+        fn test_pop_moves_to_the_previous_value() {
+            for start in [0, 1, LEN / 2, LEN - 1] {
+                let mut seq: SBtree<i32> = (0..LEN).collect();
+                let mut bound = seq.find_bound_mut(&start);
+
+                for value in (0..=start).rev() {
+                    assert_eq!(bound.as_ref(), Some(&value));
+                    assert_eq!(bound.pop(), Some(value));
+                }
+                assert!(!bound.align().is_equals());
+                assert_eq!(bound.pop(), None);
+                assert_eq!(seq.len() as i32, LEN - start - 1);
+                assert_eq!(seq.index.validate(seq.data.head_link(), true), Ok(()));
+                assert!(seq.into_iter().eq(start + 1..LEN));
+            }
+        }
+    }
+
     mod model {
         use super::*;
 
@@ -783,7 +1047,7 @@ mod tests {
                         0..=54 => {
                             log.push(Op::Insert(value));
                             assert_eq!(
-                                seq.insert(value).is_none(),
+                                seq.insert(value).is_ok(),
                                 model.insert(value),
                                 "seed {seed} insert({value}) disagreed\nops: {log:?}"
                             );
@@ -841,12 +1105,12 @@ mod tests {
                         "seed {seed} length diverged\nops: {log:?}"
                     );
                     assert_eq!(
-                        seq.lower_bound(),
+                        seq.lower_bound().as_ref(),
                         model.first(),
                         "seed {seed} lower_bound diverged"
                     );
                     assert_eq!(
-                        seq.upper_bound(),
+                        seq.upper_bound().as_ref(),
                         model.last(),
                         "seed {seed} upper_bound diverged"
                     );
@@ -882,7 +1146,7 @@ mod tests {
             let mut seq = SBtree::new();
 
             for _ in 0..if cfg!(miri) { 150 } else { 600 } {
-                seq.insert(rng.i32(0..4000));
+                _ = seq.insert(rng.i32(0..4000));
             }
             while seq.pop_upper_bound().is_some() {
                 if let Err(problem) = seq.index.validate(seq.data.head_link(), check_spaces) {
@@ -918,7 +1182,7 @@ mod tests {
 
                 rng.shuffle(&mut values);
                 for value in &values {
-                    assert_eq!(seq.insert(*value), None);
+                    assert!(seq.insert(*value).is_ok());
                 }
                 rng.shuffle(&mut values);
                 for value in &values {

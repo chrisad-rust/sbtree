@@ -1,6 +1,6 @@
 use crate::{
     AsSequenceMut,
-    sbtree::{AsSequence, SBtree, Sequence, SequenceBound},
+    sbtree::{AsSequence, SBtree, Sequence, SequenceAlignment, SequenceBound},
 };
 use std::{
     borrow::Borrow,
@@ -33,7 +33,7 @@ impl<T: Ord> SBtreeSet<T> {
     }
     /// Returns `false` and keeps the stored value if the set already contains an equal one.
     pub fn insert(&mut self, value: T) -> bool {
-        self.inner.insert(value).is_none()
+        self.inner.insert(value).is_ok()
     }
     pub fn contains<Q>(&self, value: &Q) -> bool
     where
@@ -47,8 +47,10 @@ impl<T: Ord> SBtreeSet<T> {
         T: Borrow<Q> + Ord,
         Q: Ord + ?Sized,
     {
-        match self.inner.find_bound_by(|item| item.borrow().cmp(value)) {
-            SequenceBound::Equal(found) => Some(found),
+        let bound = self.inner.find_bound_by(|item| item.borrow().cmp(value));
+
+        match bound.align() {
+            SequenceAlignment::Equal => bound.to_ref(),
             _ => None,
         }
     }
@@ -69,10 +71,10 @@ impl<T: Ord> SBtreeSet<T> {
         self.inner.remove_by(|item| item.borrow().cmp(value))
     }
     pub fn first(&self) -> Option<&T> {
-        self.inner.lower_bound()
+        self.inner.lower_bound().to_ref()
     }
     pub fn last(&self) -> Option<&T> {
-        self.inner.upper_bound()
+        self.inner.upper_bound().to_ref()
     }
     pub fn pop_first(&mut self) -> Option<T> {
         self.inner.pop_lower_bound()

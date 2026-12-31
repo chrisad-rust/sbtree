@@ -3,7 +3,7 @@ use std::{
     ops::{Add, AddAssign, Div, Shl, Sub, SubAssign},
 };
 
-use super::{link_node::NodeLink, sequence::SequenceBound, sequence_block::SequenceBlock};
+use super::{link_node::NodeLink, sequence::SequenceAlignment, sequence_block::SequenceBlock};
 
 const SIDE_SPACE_THRESHOLD: usize = 3;
 const FULL_SPACE_THRESHOLD: usize = SIDE_SPACE_THRESHOLD + SIDE_SPACE_THRESHOLD;
@@ -15,28 +15,28 @@ type LinkType<T> = NodeLink<SequenceBlock<T>>;
 #[derive(Debug)]
 pub(super) struct IndexNodeBound<T: Ord> {
     pub index: usize,
-    pub bound: SequenceBound<LinkType<T>>,
+    pub bound: (SequenceAlignment, LinkType<T>),
 }
 
 impl<T: Ord> IndexNodeBound<T> {
     #[inline(always)]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             index: 0,
-            bound: SequenceBound::None,
+            bound: (SequenceAlignment::None, NodeLink::new()),
         }
     }
     #[inline(always)]
-    pub fn from_raw(index: usize, bound: SequenceBound<LinkType<T>>) -> Self {
+    pub fn from_raw(index: usize, bound: (SequenceAlignment, LinkType<T>)) -> Self {
         Self { index, bound }
     }
     #[inline(always)]
     pub fn is_none(&self) -> bool {
-        self.bound.is_none()
+        self.bound.0.is_none()
     }
     #[inline(always)]
     pub fn is_equals(&self) -> bool {
-        matches!(self.bound, SequenceBound::Equal(_))
+        self.bound.0.is_equals()
     }
 }
 
@@ -353,18 +353,19 @@ impl<T: Ord> IndexLayerEntry<T> {
     fn len(&self) -> usize {
         self.space.sum() + 1
     }
-    fn get_bound_by<CompareFn>(&self, cmp: CompareFn) -> SequenceBound<LinkType<T>>
+    fn get_bound_by<CompareFn>(&self, cmp: CompareFn) -> (SequenceAlignment, LinkType<T>)
     where
         CompareFn: Fn(&T) -> std::cmp::Ordering,
     {
         let Some(node) = self.link.as_ref() else {
-            return SequenceBound::None;
+            return (SequenceAlignment::None, NodeLink::new());
         };
-        match node.value.locate_by(cmp) {
-            std::cmp::Ordering::Equal => SequenceBound::Equal(self.link.clone()),
-            std::cmp::Ordering::Greater => SequenceBound::Lower(self.link.clone()),
-            std::cmp::Ordering::Less => SequenceBound::Upper(self.link.clone()),
-        }
+        let align = match node.value.locate_by(cmp) {
+            std::cmp::Ordering::Equal => SequenceAlignment::Equal,
+            std::cmp::Ordering::Greater => SequenceAlignment::Lower,
+            std::cmp::Ordering::Less => SequenceAlignment::Upper,
+        };
+        (align, self.link.clone())
     }
     fn get_childs(&self) -> Option<(IndexLayerEntry<T>, IndexLayerEntry<T>)> {
         // The cursor block belongs to neither child, so each side starts at its neighbour.
@@ -603,10 +604,10 @@ impl<T: Ord> IndexLayer<T> {
     where
         CompareFn: Fn(&T) -> std::cmp::Ordering,
     {
-        let index = match &prev_bound.bound {
-            SequenceBound::None | SequenceBound::Equal(_) => return IndexNodeBound::new(),
-            SequenceBound::Upper(_) | SequenceBound::UpperTail(_) => (prev_bound.index * 2) + 1,
-            SequenceBound::Lower(_) | SequenceBound::LowerHead(_) => prev_bound.index * 2,
+        let index = match prev_bound.bound.0 {
+            SequenceAlignment::None | SequenceAlignment::Equal => return IndexNodeBound::new(),
+            SequenceAlignment::Upper | SequenceAlignment::UpperTail => (prev_bound.index * 2) + 1,
+            SequenceAlignment::Lower | SequenceAlignment::LowerHead => prev_bound.index * 2,
         };
         IndexNodeBound::from_raw(index, self.indices[index].get_bound_by(cmp))
     }
@@ -881,7 +882,7 @@ impl<T: Ord> LayeredIndex<T> {
 mod tests {
     use super::*;
     use crate::sbtree::SequenceList;
-    use crate::sbtree::sequence::Sequence;
+    use crate::sbtree::sequence::{Sequence, SequenceBound};
     use std::vec;
 
     fn block<T: Ord>(value: T) -> SequenceBlock<T> {
@@ -894,7 +895,7 @@ mod tests {
         let mut store = SequenceList::new();
 
         for item in data {
-            store.insert(block(item));
+            _ = store.insert(block(item));
         }
         let index = LayeredIndex::from_head(store.head_link().clone(), store.len());
 
@@ -952,8 +953,8 @@ mod tests {
                 layer_bound
                     .as_ref()
                     .map(|item| item.bound.clone())
-                    .unwrap_or(SequenceBound::None),
-                |item| item.find_bound(&value).to_cmp_value(),
+                    .unwrap_or((SequenceAlignment::None, NodeLink::new())),
+                |item| item.find_bound(&value).align().to_cmp_value(),
             );
             let (insert_result, new_block) = store.insert_at_bound(insert_bound, block(value));
 
@@ -988,10 +989,10 @@ mod tests {
                 layer_bound
                     .as_ref()
                     .map(|item| item.bound.clone())
-                    .unwrap_or(SequenceBound::None),
-                |item| item.find_bound(&value).to_cmp_value(),
+                    .unwrap_or((SequenceAlignment::None, NodeLink::new())),
+                |item| item.find_bound(&value).align().to_cmp_value(),
             );
-            let SequenceBound::Equal(remove_link) = remove_bound else {
+            let (SequenceAlignment::Equal, remove_link) = remove_bound else {
                 result.push(value);
                 continue;
             };
@@ -1002,7 +1003,7 @@ mod tests {
                 store.len() - 1,
             );
             println!("Index {:?} has {:?}", index, index_to_vec(index));
-            store.remove_at_bound(SequenceBound::Equal(remove_link));
+            store.remove_at_bound((SequenceAlignment::Equal, remove_link));
         }
         return result;
     }
@@ -1062,10 +1063,8 @@ mod tests {
                 // Seven blocks remain, which is exactly enough for three on each side.
                 let root = index.root.as_mut().unwrap();
                 root.link = store
-                    .find(|item| item.find_bound(&4).to_cmp_value())
-                    .value()
-                    .unwrap()
-                    .clone();
+                    .find(|item| item.find_bound(&4).align().to_cmp_value())
+                    .1;
                 root.space = Balance {
                     offset: Side::Right(4),
                     rest: 3,

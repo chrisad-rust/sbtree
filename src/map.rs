@@ -1,5 +1,6 @@
 use crate::sbtree::{
-    SBtree, SBtreeIntoIterator, SBtreeIter, SBtreeIterMut, Sequence, SequenceBound,
+    SBtree, SBtreeIntoIterator, SBtreeIter, SBtreeIterMut, Sequence, SequenceAlignment,
+    SequenceBound,
 };
 use std::{
     borrow::Borrow,
@@ -66,7 +67,7 @@ impl<K: Ord, V> SBtreeMap<K, V> {
     /// Replaces the value if the key already exists and returns the old one.
     /// The stored key is kept.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        let entry = self.inner.insert(MapEntry { key, value })?;
+        let entry = self.inner.insert(MapEntry { key, value }).err()?;
         let stored = self.inner.get_mut_by(|item| item.cmp(&entry))?;
 
         Some(std::mem::replace(&mut stored.value, entry.value))
@@ -99,8 +100,10 @@ impl<K: Ord, V> SBtreeMap<K, V> {
         K: Borrow<Q> + Ord,
         Q: Ord + ?Sized,
     {
-        match self.inner.find_bound_by(|item| item.key.borrow().cmp(key)) {
-            SequenceBound::Equal(found) => Some(found.as_pair()),
+        let bound = self.inner.find_bound_by(|item| item.key.borrow().cmp(key));
+
+        match bound.align() {
+            SequenceAlignment::Equal => bound.to_ref().map(MapEntry::as_pair),
             _ => None,
         }
     }
@@ -122,10 +125,10 @@ impl<K: Ord, V> SBtreeMap<K, V> {
             .map(MapEntry::into_pair)
     }
     pub fn first_key_value(&self) -> Option<(&K, &V)> {
-        self.inner.lower_bound().map(MapEntry::as_pair)
+        self.inner.lower_bound().to_ref().map(MapEntry::as_pair)
     }
     pub fn last_key_value(&self) -> Option<(&K, &V)> {
-        self.inner.upper_bound().map(MapEntry::as_pair)
+        self.inner.upper_bound().to_ref().map(MapEntry::as_pair)
     }
     pub fn pop_first(&mut self) -> Option<(K, V)> {
         self.inner.pop_lower_bound().map(MapEntry::into_pair)

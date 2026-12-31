@@ -1,88 +1,84 @@
 use std::fmt::Debug;
 
-pub enum SequenceBound<T> {
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum SequenceAlignment {
     None,
-    Equal(T),
-    Upper(T),
-    UpperTail(T),
-    Lower(T),
-    LowerHead(T),
+    Equal,
+    Upper,
+    UpperTail,
+    Lower,
+    LowerHead,
 }
-impl<T> SequenceBound<T> {
-    pub fn value(&self) -> Option<&'_ T> {
-        match self {
-            Self::None => None,
-            Self::Equal(value)
-            | Self::Upper(value)
-            | Self::UpperTail(value)
-            | Self::Lower(value)
-            | Self::LowerHead(value) => Some(value),
-        }
-    }
+impl SequenceAlignment {
+    #[inline(always)]
     pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
     }
+    #[inline(always)]
+    pub fn is_equals(&self) -> bool {
+        matches!(self, Self::Equal)
+    }
+    #[inline(always)]
+    pub fn is_before(&self) -> bool {
+        matches!(self, Self::LowerHead)
+    }
+    #[inline(always)]
+    pub fn is_after(&self) -> bool {
+        matches!(self, Self::UpperTail)
+    }
+    #[inline(always)]
     pub fn to_cmp_value(&self) -> std::cmp::Ordering {
         match self {
-            SequenceBound::Lower(_) | SequenceBound::Upper(_) | SequenceBound::Equal(_) => {
+            SequenceAlignment::Lower | SequenceAlignment::Upper | SequenceAlignment::Equal => {
                 std::cmp::Ordering::Equal
             }
-            SequenceBound::None | SequenceBound::UpperTail(_) => std::cmp::Ordering::Less,
-            SequenceBound::LowerHead(_) => std::cmp::Ordering::Greater,
+            SequenceAlignment::None | SequenceAlignment::UpperTail => std::cmp::Ordering::Less,
+            SequenceAlignment::LowerHead => std::cmp::Ordering::Greater,
         }
     }
 }
-impl<T: Clone> Clone for SequenceBound<T> {
-    fn clone(&self) -> Self {
-        match self {
-            SequenceBound::None => SequenceBound::None,
-            SequenceBound::Equal(value) => SequenceBound::Equal(value.clone()),
-            SequenceBound::Upper(value) => SequenceBound::Upper(value.clone()),
-            SequenceBound::UpperTail(value) => SequenceBound::UpperTail(value.clone()),
-            SequenceBound::Lower(value) => SequenceBound::Lower(value.clone()),
-            SequenceBound::LowerHead(value) => SequenceBound::LowerHead(value.clone()),
-        }
-    }
+
+pub trait SequenceBound<T> {
+    type SeqType: Sequence<T>;
+
+    fn align(&self) -> SequenceAlignment;
+    fn as_ref(&self) -> Option<&T>;
+
+    /// Moves to the next value, after the last one it stays there as `UpperTail`.
+    fn next(self) -> Self;
+    /// Moves to the previous value, before the first one it stays there as `LowerHead`.
+    fn prev(self) -> Self;
 }
-impl<T: Debug> Debug for SequenceBound<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SequenceBound::None => write!(f, "SequenceBound::None"),
-            SequenceBound::Equal(value) => write!(f, "SequenceBound::Equal({:?})", value),
-            SequenceBound::Upper(value) => write!(f, "SequenceBound::Upper({:?})", value),
-            SequenceBound::UpperTail(value) => write!(f, "SequenceBound::UpperTail({:?})", value),
-            SequenceBound::Lower(value) => write!(f, "SequenceBound::Lower({:?})", value),
-            SequenceBound::LowerHead(value) => write!(f, "SequenceBound::LowerHead({:?})", value),
-        }
-    }
-}
-impl<T: Eq> Eq for SequenceBound<T> {}
-impl<T: PartialEq> PartialEq for SequenceBound<T> {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::None, Self::None) => true,
-            (Self::Equal(lhs), Self::Equal(rhs))
-            | (Self::Upper(lhs), Self::Upper(rhs))
-            | (Self::UpperTail(lhs), Self::UpperTail(rhs))
-            | (Self::Lower(lhs), Self::Lower(rhs))
-            | (Self::LowerHead(lhs), Self::LowerHead(rhs)) => lhs.eq(rhs),
-            (_, _) => false,
-        }
-    }
+
+pub trait SequenceBoundMut<T>: SequenceBound<T> {
+    /// Inserts the value at its sorted place and moves the bound to it.
+    /// Returns the value again and stays if it could not be inserted, e.g. because it already exists.
+    fn insert(&mut self, value: T) -> Option<T>;
+    /// Removes the current value and moves the bound to the previous one.
+    /// Returns `None` and stays if the bound is not `Equal`.
+    fn pop(&mut self) -> Option<T>;
 }
 
 /// A sorted sequence without duplicates.
 pub trait Sequence<T>: Eq + IntoIterator<Item = T> {
     type KeyType: Ord;
+    type BoundType<'a>: SequenceBound<T, SeqType = Self>
+    where
+        Self: 'a;
+    type BoundMutType<'a>: SequenceBoundMut<T, SeqType = Self>
+    where
+        Self: 'a;
 
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool;
 
-    fn lower_bound(&self) -> Option<&'_ T>;
-    fn upper_bound(&self) -> Option<&'_ T>;
+    fn lower_bound(&self) -> Self::BoundType<'_>;
+    fn lower_bound_mut(&mut self) -> Self::BoundMutType<'_>;
+    fn upper_bound(&self) -> Self::BoundType<'_>;
+    fn upper_bound_mut(&mut self) -> Self::BoundMutType<'_>;
 
     /// Returns the value again if it could not be inserted, e.g. because it already exists.
-    fn insert(&mut self, value: T) -> Option<T>;
+    fn insert(&mut self, value: T) -> Result<Self::BoundMutType<'_>, T>;
 
     fn remove(&mut self, value: &Self::KeyType) -> Option<T> {
         self.remove_by(|item| item.cmp(value))
@@ -95,11 +91,17 @@ pub trait Sequence<T>: Eq + IntoIterator<Item = T> {
     fn pop_lower_bound(&mut self) -> Option<T>;
     fn pop_upper_bound(&mut self) -> Option<T>;
 
-    fn find_bound(&self, value: &Self::KeyType) -> SequenceBound<&T> {
+    fn find_bound(&self, value: &Self::KeyType) -> Self::BoundType<'_> {
         self.find_bound_by(|item| item.cmp(value))
     }
+    fn find_bound_mut(&mut self, value: &Self::KeyType) -> Self::BoundMutType<'_> {
+        self.find_bound_mut_by(|item| item.cmp(value))
+    }
     /// Like `find_bound`, `cmp` tells how a stored value compares to the searched one.
-    fn find_bound_by<CompareFn>(&self, cmp: CompareFn) -> SequenceBound<&T>
+    fn find_bound_by<CompareFn>(&self, cmp: CompareFn) -> Self::BoundType<'_>
+    where
+        CompareFn: Fn(&Self::KeyType) -> std::cmp::Ordering;
+    fn find_bound_mut_by<CompareFn>(&mut self, cmp: CompareFn) -> Self::BoundMutType<'_>
     where
         CompareFn: Fn(&Self::KeyType) -> std::cmp::Ordering;
 
