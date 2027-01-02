@@ -22,28 +22,9 @@ impl<T> From<T> for Node<T> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct NodeLink<T> {
-    link: Option<std::ptr::NonNull<Node<T>>>,
-    _invariant: PhantomData<*mut T>,
-}
+pub(super) type NodeLink<T> = Link<Node<T>>;
 
-impl<T> NodeLink<T> {
-    pub fn new() -> Self {
-        Self {
-            link: None,
-            _invariant: PhantomData,
-        }
-    }
-    pub fn is_empty(&self) -> bool {
-        self.link.is_none()
-    }
-    pub fn as_ref<'a>(&self) -> Option<&'a Node<T>> {
-        self.link.as_ref().map(|item| unsafe { item.as_ref() })
-    }
-    pub fn as_mut<'a>(&mut self) -> Option<&'a mut Node<T>> {
-        self.link.as_mut().map(|item| unsafe { item.as_mut() })
-    }
+impl<T> Link<Node<T>> {
     pub fn get_prev(&self) -> Option<NodeLink<T>> {
         self.as_ref().and_then(|item| {
             if item.prev.is_empty() {
@@ -60,13 +41,41 @@ impl<T> NodeLink<T> {
             Some(item.next.clone())
         })
     }
-    pub fn take(&mut self) -> Option<Node<T>> {
+}
+
+pub struct Link<T> {
+    link: Option<std::ptr::NonNull<T>>,
+    _invariant: PhantomData<*mut T>,
+}
+
+impl<T> Link<T> {
+    pub fn new() -> Self {
+        Self {
+            link: None,
+            _invariant: PhantomData,
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.link.is_none()
+    }
+    pub fn as_ref<'a>(&self) -> Option<&'a T> {
+        self.link.as_ref().map(|item| unsafe { item.as_ref() })
+    }
+    pub fn as_mut<'a>(&mut self) -> Option<&'a mut T> {
+        self.link.as_mut().map(|item| unsafe { item.as_mut() })
+    }
+    pub fn take(&mut self) -> Option<T> {
         self.link
             .take()
             .map(|item| Box::take(unsafe { Box::from_non_null(item) }).0)
     }
 }
-impl<T> Clone for NodeLink<T> {
+impl<T> Debug for Link<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.link)
+    }
+}
+impl<T> Clone for Link<T> {
     fn clone(&self) -> Self {
         Self {
             link: self.link,
@@ -74,13 +83,19 @@ impl<T> Clone for NodeLink<T> {
         }
     }
 }
-impl<T> Default for NodeLink<T> {
+impl<T> Default for Link<T> {
     fn default() -> Self {
         Self::new()
     }
 }
-impl<T> From<Node<T>> for NodeLink<T> {
-    fn from(value: Node<T>) -> Self {
+impl<T> Eq for Link<T> {}
+impl<T> PartialEq for Link<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.link == other.link
+    }
+}
+impl<T> From<T> for Link<T> {
+    fn from(value: T) -> Self {
         let ptr = Box::into_non_null(Box::new(value));
         Self {
             link: Some(ptr),

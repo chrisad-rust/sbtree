@@ -1,5 +1,7 @@
 mod index_layer;
 mod link_node;
+#[allow(dead_code)] // Replaces `index_layer` in the next step.
+mod segment_index;
 mod sequence;
 mod sequence_block;
 mod sequence_list;
@@ -59,7 +61,7 @@ macro_rules! bound_impl {
                 let Some(bound) = self.block_bound().map(|item| item.next()) else {
                     return self;
                 };
-                let (index, is_after) = (bound.index, bound.align().is_after());
+                let (index, is_after) = (bound.raw_index(), bound.align().is_after());
 
                 (self.current, self.index) = match self.current.get_next() {
                     Some(link) if is_after => (link, Ok(0)),
@@ -71,7 +73,7 @@ macro_rules! bound_impl {
                 let Some(bound) = self.block_bound().map(|item| item.prev()) else {
                     return self;
                 };
-                let (index, is_before) = (bound.index, bound.align().is_before());
+                let (index, is_before) = (bound.raw_index(), bound.align().is_before());
 
                 (self.current, self.index) = match self.current.get_prev() {
                     Some(link) if is_before => last_value(link),
@@ -87,7 +89,7 @@ macro_rules! bound_impl {
 fn last_value<T: Ord>(link: BlockLink<T>) -> (BlockLink<T>, Result<usize, usize>) {
     let index = link
         .as_ref()
-        .map_or(Err(0), |node| node.value.upper_bound().index);
+        .map_or(Err(0), |node| node.value.upper_bound().raw_index());
     (link, index)
 }
 
@@ -187,7 +189,7 @@ impl<'a, T: Ord> SequenceBoundMut<T> for SBtreeBound<'a, T, &'a mut SBtree<T>> {
         let removed = if node.value.len() > 1 {
             let mut bound = BlockBoundMut::new(&mut node.value, self.index);
             let removed = bound.pop();
-            self.index = bound.index;
+            self.index = bound.raw_index();
             removed
         } else {
             let block = self.seq.remove_block(self.current.clone());
@@ -285,7 +287,7 @@ impl<T: Ord> SBtree<T> {
         let (_, link) = self.find_by(cmp);
         let index = link
             .as_ref()
-            .map_or(Err(0), |node| node.value.find_bound_by(cmp).index);
+            .map_or(Err(0), |node| node.value.find_bound_by(cmp).raw_index());
         (link, index)
     }
     /// Inserts the value into the found block, or into a new one if there is no space.
@@ -333,7 +335,12 @@ impl<T: Ord> SBtree<T> {
         let Some(node) = target.as_mut() else {
             return Err(value);
         };
-        let index = node.value.insert(value)?.index.unwrap_or_default();
+        let index = node
+            .value
+            .insert(value)?
+            .raw_index()
+            .clone()
+            .unwrap_or_default();
         self.len += 1;
         Ok((target, index))
     }

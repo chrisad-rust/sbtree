@@ -14,6 +14,9 @@ macro_rules! bound_impl {
                     _lifetime: PhantomData,
                 }
             }
+            pub(super) fn raw_index(&self) -> Result<usize, usize> {
+                self.index.clone()
+            }
             pub(super) fn value_index(&self) -> Option<usize> {
                 if self.seq.is_empty() {
                     return None;
@@ -66,7 +69,7 @@ macro_rules! bound_impl {
 #[derive(Debug, PartialEq, Eq)]
 pub struct SequenceBlockBound<'a, Seq> {
     seq: Seq,
-    pub(super) index: Result<usize, usize>,
+    index: Result<usize, usize>,
     _lifetime: PhantomData<&'a Seq>,
 }
 
